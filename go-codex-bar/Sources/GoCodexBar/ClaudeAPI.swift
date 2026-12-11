@@ -22,57 +22,44 @@ struct ClaudeAPI: Sendable {
 
     let session: URLSession
 
-    init(session: URLSession = .shared) {
+    init(session: URLSession = .withoutCookies) {
         self.session = session
     }
 
     func fetchUsage(credentials: ClaudeOAuthCredentials) async throws -> ClaudeUsageResponse {
-        let request = self.request(url: Self.usageURL, credentials: credentials, includesBeta: true)
-
-        let (data, response) = try await self.session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw ClaudeAPIError.invalidResponse }
-        switch http.statusCode {
-        case 200:
-            do {
-                return try JSONDecoder().decode(ClaudeUsageResponse.self, from: data)
-            } catch {
-                throw ClaudeAPIError.invalidResponse
-            }
-        case 401: throw ClaudeAPIError.unauthorized
-        case 429: throw ClaudeAPIError.rateLimited
-        default: throw ClaudeAPIError.server(http.statusCode)
-        }
+        try await self.get(Self.usageURL, credentials: credentials, includesBeta: true)
     }
 
     func fetchEmail(credentials: ClaudeOAuthCredentials) async throws -> String? {
-        let request = self.request(url: Self.profileURL, credentials: credentials, includesBeta: false)
-        let (data, response) = try await self.session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw ClaudeAPIError.invalidResponse }
-        switch http.statusCode {
-        case 200:
-            let profile = try JSONDecoder().decode(ClaudeProfileResponse.self, from: data)
-            return profile.account?.emailAddress ?? profile.emailAddress ?? profile.email
-        case 401: throw ClaudeAPIError.unauthorized
-        case 429: throw ClaudeAPIError.rateLimited
-        default: throw ClaudeAPIError.server(http.statusCode)
-        }
+        let profile: ClaudeProfileResponse = try await self.get(Self.profileURL, credentials: credentials, includesBeta: false)
+        return profile.account?.emailAddress ?? profile.emailAddress ?? profile.email
     }
 
-    private func request(
-        url: URL,
+    private func get<Response: Decodable>(
+        _ url: URL,
         credentials: ClaudeOAuthCredentials,
-        includesBeta: Bool) -> URLRequest
+        includesBeta: Bool) async throws -> Response
     {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
-        request.httpMethod = "GET"
         request.setValue("Bearer \(credentials.accessToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if includesBeta {
             request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
             request.setValue("claude-code/2.1.0", forHTTPHeaderField: "User-Agent")
         }
-        return request
+
+        let (data, response) = try await self.session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw ClaudeAPIError.invalidResponse }
+        switch http.statusCode {
+        case 200..<300:
+            guard let value = try? JSONDecoder().decode(Response.self, from: data) else {
+                throw ClaudeAPIError.invalidResponse
+            }
+            return value
+        case 401: throw ClaudeAPIError.unauthorized
+        case 429: throw ClaudeAPIError.rateLimited
+        default: throw ClaudeAPIError.server(http.statusCode)
+        }
     }
 }
 

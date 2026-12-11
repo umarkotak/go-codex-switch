@@ -80,17 +80,13 @@ final class LidAwakeController: ObservableObject {
 
     nonisolated private static func runCommand(_ executable: String, _ arguments: [String]) async throws -> String {
         try await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-            try process.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            let output = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard process.terminationStatus == 0 else {
+            // No timeout: osascript waits for the administrator prompt.
+            let result = try ProcessRunner.run(executable, arguments, timeout: nil)
+            let output = [result.stdout, result.stderr]
+                .map { String(decoding: $0, as: UTF8.self) }
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard result.succeeded else {
                 if executable == "/usr/bin/osascript", output.contains("(-128)") {
                     throw LidAwakeError.cancelled
                 }

@@ -12,6 +12,11 @@ struct GeminiUsageWindow: Identifiable, Sendable {
     let remainingPercent: Double?
     let resetDate: Date?
     let resetDescription: String?
+
+    /// The title without the provider prefix, for the narrow usage columns on a card.
+    var shortTitle: String {
+        self.title.replacingOccurrences(of: "Gemini ", with: "").replacingOccurrences(of: "Claude/GPT ", with: "Claude ")
+    }
 }
 
 struct GeminiAccountSnapshot: Identifiable, Sendable {
@@ -21,6 +26,9 @@ struct GeminiAccountSnapshot: Identifiable, Sendable {
     let source: String
     let windows: [GeminiUsageWindow]
     let updatedAt: Date
+    var isActive = false
+    var isSaved = false
+    var usageError: String? = nil
 
     var title: String { self.email ?? self.source }
 }

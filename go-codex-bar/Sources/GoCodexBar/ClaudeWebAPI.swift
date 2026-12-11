@@ -33,16 +33,8 @@ struct ClaudeWebAPI: Sendable {
 
     let session: URLSession
 
-    init(session: URLSession = ClaudeWebAPI.makeSession()) {
+    init(session: URLSession = .withoutCookies) {
         self.session = session
-    }
-
-    static func makeSession() -> URLSession {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpShouldSetCookies = false
-        configuration.httpCookieStorage = nil
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: configuration)
     }
 
     func fetchUsage(sessionKey: String) async throws -> ClaudeUsageResponse {

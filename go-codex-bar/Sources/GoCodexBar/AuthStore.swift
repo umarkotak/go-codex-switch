@@ -47,11 +47,7 @@ struct AuthStore: Sendable {
         }
         let value = try self.readAuth(at: self.authURL)
         let email = try Self.email(fromIDToken: value.auth.tokens.idToken)
-        try FileManager.default.createDirectory(
-            at: self.savedDirectory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
-        try self.write(value.data, to: self.savedURL(for: email))
+        try SecureFile.write(value.data, to: self.savedURL(for: email))
         return email
     }
 
@@ -67,12 +63,7 @@ struct AuthStore: Sendable {
         guard FileManager.default.fileExists(atPath: source.path) else {
             throw AuthStoreError.accountNotFound(email)
         }
-        let data = try Data(contentsOf: source)
-        try FileManager.default.createDirectory(
-            at: self.codexDirectory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
-        try self.write(data, to: self.authURL)
+        try SecureFile.write(Data(contentsOf: source), to: self.authURL)
         return true
     }
 
@@ -116,17 +107,30 @@ struct AuthStore: Sendable {
         let email = try Self.email(fromIDToken: current.auth.tokens.idToken)
         let savedURL = self.savedURL(for: email)
         guard FileManager.default.fileExists(atPath: savedURL.path) else { return }
-        try self.write(current.data, to: savedURL)
+        try SecureFile.write(current.data, to: savedURL)
     }
 
+    /// Writes renewed tokens into the saved copy (and `auth.json` for the active account), keeping every field
+    /// of those files that `AuthFile` does not model.
     func saveRefreshed(_ auth: AuthFile, for email: String, isActive: Bool) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(auth)
-        try self.write(data, to: self.savedURL(for: email))
+        let savedURL = self.savedURL(for: email)
+        try SecureFile.write(Self.merging(auth, into: try? Data(contentsOf: savedURL)), to: savedURL)
         if isActive {
-            try self.write(data, to: self.authURL)
+            try SecureFile.write(Self.merging(auth, into: try? Data(contentsOf: self.authURL)), to: self.authURL)
         }
+    }
+
+    static func merging(_ auth: AuthFile, into existing: Data?) throws -> Data {
+        var root = existing.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        let renewed = try JSONSerialization.jsonObject(with: JSONEncoder().encode(auth)) as? [String: Any] ?? [:]
+        for (key, value) in renewed {
+            if let tokens = value as? [String: Any], let current = root[key] as? [String: Any] {
+                root[key] = current.merging(tokens) { $1 }
+            } else {
+                root[key] = value
+            }
+        }
+        return try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
     }
 
     private func readAuth(at url: URL) throws -> (auth: AuthFile, data: Data) {
@@ -142,11 +146,6 @@ struct AuthStore: Sendable {
         self.savedDirectory.appendingPathComponent(email + ".auth.json")
     }
 
-    private func write(_ data: Data, to url: URL) throws {
-        try data.write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-    }
-
     static func email(fromIDToken token: String) throws -> String {
         let parts = token.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count >= 2 else { throw AuthStoreError.invalidToken }
@@ -156,7 +155,8 @@ struct AuthStore: Sendable {
         guard let data = Data(base64Encoded: payload),
               let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let email = object["email"] as? String,
-              !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+              !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              SecureFile.isSafeFileName(email)
         else {
             throw AuthStoreError.invalidToken
         }

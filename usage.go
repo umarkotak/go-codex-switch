@@ -1,13 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -24,7 +22,6 @@ type CodexUsageClient struct {
 type CodexUsageResponse struct {
 	PlanType  string                `json:"plan_type"`
 	RateLimit CodexRateLimitDetails `json:"rate_limit"`
-	Credits   *CodexCreditDetails   `json:"credits"`
 }
 
 type CodexRateLimitDetails struct {
@@ -36,12 +33,6 @@ type CodexUsageWindow struct {
 	UsedPercent        float64 `json:"used_percent"`
 	ResetAt            int64   `json:"reset_at"`
 	LimitWindowSeconds int     `json:"limit_window_seconds"`
-}
-
-type CodexCreditDetails struct {
-	HasCredits bool     `json:"has_credits"`
-	Unlimited  bool     `json:"unlimited"`
-	Balance    *float64 `json:"balance"`
 }
 
 type CodexResetCreditsResponse struct {
@@ -57,43 +48,6 @@ type CodexResetCredit struct {
 	ExpiresAt *time.Time `json:"expires_at"`
 }
 
-func (details *CodexCreditDetails) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		HasCredits bool            `json:"has_credits"`
-		Unlimited  bool            `json:"unlimited"`
-		Balance    json.RawMessage `json:"balance"`
-	}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-
-	*details = CodexCreditDetails{
-		HasCredits: raw.HasCredits,
-		Unlimited:  raw.Unlimited,
-	}
-	if len(raw.Balance) == 0 || bytes.Equal(raw.Balance, []byte("null")) {
-		return nil
-	}
-
-	var number float64
-	if err := json.Unmarshal(raw.Balance, &number); err == nil {
-		details.Balance = &number
-		return nil
-	}
-
-	var text string
-	if err := json.Unmarshal(raw.Balance, &text); err != nil {
-		return nil
-	}
-	parsed, err := strconv.ParseFloat(text, 64)
-	if err != nil {
-		return nil
-	}
-
-	details.Balance = &parsed
-	return nil
-}
-
 func DefaultCodexUsageClient() CodexUsageClient {
 	return CodexUsageClient{
 		Endpoint:             defaultCodexUsageEndpoint,
@@ -105,72 +59,62 @@ func DefaultCodexUsageClient() CodexUsageClient {
 }
 
 func (client CodexUsageClient) FetchResetCredits(authFile AuthFile) (CodexResetCreditsResponse, error) {
-	endpoint := strings.TrimSpace(client.ResetCreditsEndpoint)
-	if endpoint == "" {
-		endpoint = defaultCodexResetCreditsEndpoint
-	}
-
-	request, err := client.newAuthenticatedRequest(endpoint, authFile)
+	resetCredits, err := getJSON[CodexResetCreditsResponse](client, client.ResetCreditsEndpoint,
+		defaultCodexResetCreditsEndpoint, "reset credits", authFile, map[string]string{
+			"OpenAI-Beta": "codex-1",
+			"originator":  "Codex Desktop",
+		})
 	if err != nil {
-		return CodexResetCreditsResponse{}, fmt.Errorf("create reset credits request: %w", err)
-	}
-	request.Header.Set("OpenAI-Beta", "codex-1")
-	request.Header.Set("originator", "Codex Desktop")
-
-	response, err := client.httpClient().Do(request)
-	if err != nil {
-		return CodexResetCreditsResponse{}, fmt.Errorf("fetch reset credits: %w", err)
-	}
-	defer response.Body.Close()
-
-	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
-		return CodexResetCreditsResponse{}, errors.New("reset credits auth failed")
-	}
-	if response.StatusCode < 200 || response.StatusCode > 299 {
-		return CodexResetCreditsResponse{}, fmt.Errorf("reset credits api returned %d", response.StatusCode)
-	}
-
-	var resetCredits CodexResetCreditsResponse
-	if err := json.NewDecoder(response.Body).Decode(&resetCredits); err != nil {
-		return CodexResetCreditsResponse{}, fmt.Errorf("parse reset credits response: %w", err)
+		return CodexResetCreditsResponse{}, err
 	}
 	if resetCredits.AvailableCount < 0 {
 		return CodexResetCreditsResponse{}, errors.New("reset credits api returned a negative available count")
 	}
-
 	return resetCredits, nil
 }
 
 func (client CodexUsageClient) FetchUsage(authFile AuthFile) (CodexUsageResponse, error) {
-	endpoint := strings.TrimSpace(client.Endpoint)
-	if endpoint == "" {
-		endpoint = defaultCodexUsageEndpoint
+	return getJSON[CodexUsageResponse](client, client.Endpoint, defaultCodexUsageEndpoint, "usage", authFile, nil)
+}
+
+// getJSON sends an authenticated GET to endpoint (or fallback when it is empty) and decodes the JSON reply.
+// name labels errors, such as "usage".
+func getJSON[T any](
+	client CodexUsageClient,
+	endpoint, fallback, name string,
+	authFile AuthFile,
+	headers map[string]string,
+) (T, error) {
+	var result T
+	if endpoint = strings.TrimSpace(endpoint); endpoint == "" {
+		endpoint = fallback
 	}
 
 	request, err := client.newAuthenticatedRequest(endpoint, authFile)
 	if err != nil {
-		return CodexUsageResponse{}, fmt.Errorf("create usage request: %w", err)
+		return result, fmt.Errorf("create %s request: %w", name, err)
+	}
+	for key, value := range headers {
+		request.Header.Set(key, value)
 	}
 
 	response, err := client.httpClient().Do(request)
 	if err != nil {
-		return CodexUsageResponse{}, fmt.Errorf("fetch usage: %w", err)
+		return result, fmt.Errorf("fetch %s: %w", name, err)
 	}
 	defer response.Body.Close()
 
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
-		return CodexUsageResponse{}, errors.New("usage auth failed")
+		return result, fmt.Errorf("%s auth failed", name)
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		return CodexUsageResponse{}, fmt.Errorf("usage api returned %d", response.StatusCode)
+		return result, fmt.Errorf("%s api returned %d", name, response.StatusCode)
 	}
 
-	var usage CodexUsageResponse
-	if err := json.NewDecoder(response.Body).Decode(&usage); err != nil {
-		return CodexUsageResponse{}, fmt.Errorf("parse usage response: %w", err)
+	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
+		return result, fmt.Errorf("parse %s response: %w", name, err)
 	}
-
-	return usage, nil
+	return result, nil
 }
 
 func (client CodexUsageClient) newAuthenticatedRequest(endpoint string, authFile AuthFile) (*http.Request, error) {
@@ -198,14 +142,6 @@ func (client CodexUsageClient) httpClient() *http.Client {
 		return client.HTTPClient
 	}
 	return http.DefaultClient
-}
-
-func FormatCodexUsage(usage *CodexUsageResponse, usageError string) string {
-	return FormatCodexUsageAt(usage, usageError, time.Now())
-}
-
-func FormatCodexUsageAt(usage *CodexUsageResponse, usageError string, now time.Time) string {
-	return strings.Join(FormatCodexUsagePartsAt(usage, usageError, now), " | ")
 }
 
 func FormatCodexUsagePartsAt(usage *CodexUsageResponse, usageError string, now time.Time) []string {

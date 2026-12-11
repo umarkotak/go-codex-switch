@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// Claude Code on macOS keeps its OAuth login in the login Keychain as a generic password named
 /// `Claude Code-credentials` (plus a suffixed name per `CLAUDE_CONFIG_DIR`). The value is the same JSON as
@@ -28,10 +29,10 @@ struct ClaudeCodeKeychain: Sendable {
     }
 
     /// Every Claude Code credential item, default first.
-    func items() -> [Item] {
+    func items(servicePrefix: String = Self.servicePrefix) -> [Item] {
         let result = self.run(["dump-keychain"], nil)
         guard result.status == 0 else { return [] }
-        return Self.parseItems(String(decoding: result.output, as: UTF8.self))
+        return Self.parseItems(String(decoding: result.output, as: UTF8.self), servicePrefix: servicePrefix)
     }
 
     func read(_ item: Item) -> Data? {
@@ -50,25 +51,49 @@ struct ClaudeCodeKeychain: Sendable {
         return Data(text.utf8)
     }
 
-    /// Replaces the item's value, creating it when missing. The value goes through stdin, not the command line.
+    /// Replaces the item's value, creating it when missing. The value goes to `security` through stdin, never the
+    /// command line, where other users could read it with `ps`.
+    ///
+    /// `security -i` reads at most 4095 bytes per line and runs a longer line in pieces, which would store a cut-off
+    /// value. Values that do not fit are written through the Security framework instead; macOS may then ask once
+    /// to allow access to the item.
     func write(_ data: Data, to item: Item) throws {
         let account = item.account ?? NSUserName()
-        let hex = data.map { String(format: "%02x", $0) }.joined()
-        let command = "add-generic-password -U -a \(Self.quoted(account)) -s \(Self.quoted(item.service)) -X \(hex)\n"
-        let result = self.run(["-i"], Data(command.utf8))
-        guard result.status == 0 else {
-            throw ClaudeAuthStoreError.keychainWriteFailed(result.status)
+        let command = "add-generic-password -U -a \(Self.quoted(account)) -s \(Self.quoted(item.service)) -X \(data.hexString)\n"
+        if command.utf8.count < Self.interactiveLineLimit {
+            let result = self.run(["-i"], Data(command.utf8))
+            guard result.status == 0 else { throw KeychainWriteError(service: item.service, status: result.status) }
+            return
         }
+        try self.writeLarge(data, item.service, account)
     }
 
-    static func parseItems(_ dump: String) -> [Item] {
+    /// The longest line `security -i` runs as one command.
+    static let interactiveLineLimit = 4096
+
+    var writeLarge: @Sendable (_ data: Data, _ service: String, _ account: String) throws -> Void = { data, service, account in
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        var status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = query
+            item[kSecValueData as String] = data
+            status = SecItemAdd(item as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw KeychainWriteError(service: service, status: status) }
+    }
+
+    static func parseItems(_ dump: String, servicePrefix: String = Self.servicePrefix) -> [Item] {
         var items: [Item] = []
         var service: String?
         var account: String?
         var isGenericPassword = false
 
         func flush() {
-            if isGenericPassword, let service, service.hasPrefix(Self.servicePrefix) {
+            if isGenericPassword, let service, service.hasPrefix(servicePrefix) {
                 let item = Item(service: service, account: account)
                 if !items.contains(item) { items.append(item) }
             }
@@ -103,17 +128,7 @@ struct ClaudeCodeKeychain: Sendable {
     }
 
     private static func hexDecoded(_ text: String) -> Data? {
-        let hex = text.hasPrefix("0x") ? String(text.dropFirst(2)) : text
-        guard hex.count.isMultiple(of: 2), hex.allSatisfy(\.isHexDigit) else { return nil }
-        var data = Data(capacity: hex.count / 2)
-        var index = hex.startIndex
-        while index < hex.endIndex {
-            let next = hex.index(index, offsetBy: 2)
-            guard let byte = UInt8(hex[index..<next], radix: 16) else { return nil }
-            data.append(byte)
-            index = next
-        }
-        return data
+        Data(hex: text.hasPrefix("0x") ? String(text.dropFirst(2)) : text)
     }
 
     private static func quoted(_ value: String) -> String {
@@ -122,25 +137,35 @@ struct ClaudeCodeKeychain: Sendable {
 
     @Sendable
     static func runSecurity(arguments: [String], input: Data?) -> CommandResult {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        process.arguments = arguments
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = Pipe()
-        let stdin = Pipe()
-        if input != nil { process.standardInput = stdin }
-        do {
-            try process.run()
-        } catch {
+        guard let output = try? ProcessRunner.run("/usr/bin/security", arguments, input: input) else {
             return CommandResult(status: -1, output: Data())
         }
-        if let input {
-            stdin.fileHandleForWriting.write(input)
-            try? stdin.fileHandleForWriting.close()
+        return CommandResult(status: output.status, output: output.stdout)
+    }
+}
+
+struct KeychainWriteError: LocalizedError, Equatable {
+    let service: String
+    let status: Int32
+
+    var errorDescription: String? {
+        "Could not update the Keychain item \"\(self.service)\" (status \(self.status))."
+    }
+}
+
+extension Data {
+    var hexString: String { self.map { String(format: "%02x", $0) }.joined() }
+
+    init?(hex: String) {
+        guard hex.count.isMultiple(of: 2) else { return nil }
+        var data = Data(capacity: hex.count / 2)
+        var index = hex.startIndex
+        while index < hex.endIndex {
+            let next = hex.index(index, offsetBy: 2)
+            guard let byte = UInt8(hex[index..<next], radix: 16) else { return nil }
+            data.append(byte)
+            index = next
         }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return CommandResult(status: process.terminationStatus, output: data)
+        self = data
     }
 }

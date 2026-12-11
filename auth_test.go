@@ -550,3 +550,36 @@ func testJWT(header, payload string) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(header)) + "." +
 		base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".signature"
 }
+
+func TestEmailFromIDTokenRejectsPathsAsEmail(t *testing.T) {
+	for _, email := range []string{"../escape@x.com", "a/b@x.com", "..", "."} {
+		if _, err := EmailFromIDToken(testJWT(`{"alg":"none"}`, `{"email":"`+email+`"}`)); err == nil {
+			t.Fatalf("EmailFromIDToken(%q) returned nil error", email)
+		}
+	}
+}
+
+func TestSaveAuthReplacesLooseSavedFileWithPrivateOne(t *testing.T) {
+	homeDir := t.TempDir()
+	mustWriteAuthFile(t, homeDir, "me@gmail.com")
+	mustWriteSavedAuthFile(t, homeDir, "me@gmail.com", "old")
+	if err := os.Chmod(savedAuthPath(homeDir, "me@gmail.com"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := SaveAuth(homeDir); err != nil {
+		t.Fatalf("SaveAuth returned error: %v", err)
+	}
+
+	info, err := os.Stat(savedAuthPath(homeDir, "me@gmail.com"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("saved auth mode = %o, want 600", perm)
+	}
+	entries, _ := os.ReadDir(filepath.Join(homeDir, switchDirName))
+	if len(entries) != 1 {
+		t.Fatalf("switch dir has %d entries, want only the saved file", len(entries))
+	}
+}

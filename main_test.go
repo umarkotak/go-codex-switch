@@ -293,16 +293,16 @@ func TestParseNextArgs(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			noRestart, err := parseNextArgs(tt.args)
+			noRestart, err := parseNoRestartArgs("next", tt.args)
 			if tt.wantErr {
 				if err == nil {
-					t.Fatal("parseNextArgs returned nil error")
+					t.Fatal("parseNoRestartArgs returned nil error")
 				}
 				return
 			}
 
 			if err != nil {
-				t.Fatalf("parseNextArgs returned error: %v", err)
+				t.Fatalf("parseNoRestartArgs returned error: %v", err)
 			}
 			if noRestart != tt.wantNoRestart {
 				t.Fatalf("noRestart = %t, want %t", noRestart, tt.wantNoRestart)
@@ -312,15 +312,15 @@ func TestParseNextArgs(t *testing.T) {
 }
 
 func TestParseMaxingArgs(t *testing.T) {
-	noRestart, err := parseMaxingArgs([]string{"--no-restart"})
+	noRestart, err := parseNoRestartArgs("maxing", []string{"--no-restart"})
 	if err != nil {
-		t.Fatalf("parseMaxingArgs returned error: %v", err)
+		t.Fatalf("parseNoRestartArgs returned error: %v", err)
 	}
 	if !noRestart {
 		t.Fatal("noRestart = false, want true")
 	}
 
-	if _, err := parseMaxingArgs([]string{"unexpected"}); err == nil {
-		t.Fatal("parseMaxingArgs returned nil error for unexpected argument")
+	if _, err := parseNoRestartArgs("maxing", []string{"unexpected"}); err == nil {
+		t.Fatal("parseNoRestartArgs returned nil error for unexpected argument")
 	}
 }

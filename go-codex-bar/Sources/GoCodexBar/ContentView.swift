@@ -19,8 +19,8 @@ struct ContentView: View {
     @State private var panelWindowNumber: Int?
     @FocusState private var timerInputFocused: Bool
     @State private var listContentHeight: CGFloat = 0
-    /// Keeps the whole panel at most about 700 points tall; shorter lists shrink the panel instead of
-    /// leaving empty space below the last section.
+    /// The account list's maximum height, which keeps the whole panel about 700 points tall; shorter lists
+    /// shrink the panel instead of leaving empty space below the last section.
     private static let maxListHeight: CGFloat = 560
 
     var body: some View {
@@ -51,20 +51,17 @@ struct ContentView: View {
         }
         .onAppear {
             Task { await self.lidAwake.refresh() }
-            Task {
-                await self.model.refreshOnOpen()
-            }
+            Task { await self.model.refreshIfStale() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) {
             self.refreshWhenPanelOpens(notification: $0)
         }
-        .onChange(of: self.model.statusMessage) { message in
-            guard let message else { return }
-            Task {
-                try? await Task.sleep(for: .seconds(4))
-                guard self.model.statusMessage == message else { return }
-                self.model.statusMessage = nil
-            }
+        // Restarts with each new message, so an earlier timer never clears a later message.
+        .task(id: self.model.statusMessage) {
+            guard let message = self.model.statusMessage else { return }
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, self.model.statusMessage == message else { return }
+            self.model.statusMessage = nil
         }
         .alert("Log out of Codex?", isPresented: self.$confirmsLogout) {
             Button("Cancel", role: .cancel) {}
@@ -120,9 +117,7 @@ struct ContentView: View {
 
         self.timerInputFocused = false
         Task { await self.lidAwake.refresh() }
-        Task {
-            await self.model.refreshOnOpen()
-        }
+        Task { await self.model.refreshIfStale() }
     }
 
     private var stayAwakeSection: some View {
@@ -198,7 +193,7 @@ struct ContentView: View {
             Button {
                 Task { await self.model.refresh() }
             } label: {
-                if self.model.isRefreshing {
+                if self.model.isRefreshingAny {
                     ProgressView()
                         .controlSize(.mini)
                 } else {
@@ -206,7 +201,7 @@ struct ContentView: View {
                 }
             }
             .buttonStyle(.borderless)
-            .disabled(self.model.isRefreshing || self.model.isRefreshingExpired)
+            .disabled(self.model.isRefreshingAny || self.model.isRefreshingExpired)
             .help("Refresh usage")
 
             Menu {
@@ -253,6 +248,7 @@ struct ContentView: View {
                                     isRecommended: account.email == self.model.recommendedEmail,
                                     isBusy: account.email == self.model.busyEmail,
                                     isRefreshing: account.email == self.model.refreshingEmail,
+                                    isEnabled: self.model.canRemoveCodexAccount,
                                     usageError: account.usageError,
                                     session: account.primaryWindow.flatMap {
                                         UsageLine(title: "Session", remaining: $0.remainingPercent, resetDate: $0.resetDate)
@@ -266,6 +262,7 @@ struct ContentView: View {
                                 {
                                     Task { await self.model.switchTo(email: account.email) }
                                 }
+                                .id(Self.codexCardID(account.email))
                                 .contextMenu {
                                     Button("Restore Projects…", systemImage: "arrow.counterclockwise") {
                                         self.chooseProjectBackup(email: account.email)
@@ -301,64 +298,14 @@ struct ContentView: View {
                             Button("Restart ChatGPT", systemImage: "arrow.clockwise.circle") {
                                 Task { await self.model.restartCodex() }
                             }
+                            .disabled(!self.model.canRemoveCodexAccount)
                             Button("Log Out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
                                 self.confirmsLogout = true
                             }
+                            .disabled(!self.model.canRemoveCodexAccount)
                         }
                     }
-                    Section {
-                        if !self.claudeHidden {
-                            if self.model.claudeAccounts.isEmpty && self.model.claudeRefreshCount == 0 {
-                                Text("No Claude Code login found. Run `claude` and sign in, then refresh.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            if let error = self.model.claudeDesktopError {
-                                Label(error, systemImage: "exclamationmark.triangle")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                                    .lineLimit(4)
-                            }
-                            ForEach(self.mergedClaudeAccounts) { account in
-                                self.claudeCard(account)
-                            }
-                        }
-                    } header: {
-                        self.accountSectionHeader(
-                            "Claude", count: self.mergedClaudeAccounts.count, isHidden: self.$claudeHidden)
-                        {
-                            Button("Save Current Claude Code", systemImage: "square.and.arrow.down") {
-                                Task { await self.model.saveCurrentClaude() }
-                            }
-                            Button("Next Claude Code", systemImage: "arrow.right.circle") {
-                                Task { await self.model.nextClaude() }
-                            }
-                            .disabled(self.model.claudeAccounts.count < 2)
-                            Button("Maxing Claude Code", systemImage: "gauge.with.dots.needle.67percent") {
-                                Task { await self.model.maxingClaude() }
-                            }
-                            .disabled(self.model.claudeRecommendedEmail == nil)
-                            Divider()
-                            Button("Add Claude Profile", systemImage: "person.badge.plus") {
-                                Task { await self.model.addClaudeProfile() }
-                            }
-                            .disabled(self.model.busyClaudeDesktopEmail != nil)
-                            Button("Next Claude Desktop", systemImage: "arrow.right.circle") {
-                                Task { await self.model.nextClaudeDesktop() }
-                            }
-                            .disabled(self.model.claudeDesktopAccounts.isEmpty)
-                            Button("Maxing Claude Desktop", systemImage: "gauge.with.dots.needle.67percent") {
-                                Task { await self.model.maxingClaudeDesktop() }
-                            }
-                            .disabled(self.model.claudeDesktopRecommendedEmail == nil)
-                            if !self.model.hiddenClaudeProfiles.isEmpty {
-                                Button("Restore Hidden Desktop Profiles", systemImage: "eye") {
-                                    Task { await self.model.restoreHiddenClaudeProfiles() }
-                                }
-                                .disabled(!self.model.canRemoveClaudeDesktopAccount)
-                            }
-                        }
-                    }
+                    self.claudeSection(self.mergedClaudeAccounts)
                     self.geminiSection
                     if self.model.accounts.isEmpty && self.model.claudeAccounts.isEmpty
                         && self.model.claudeDesktopAccounts.isEmpty
@@ -382,12 +329,66 @@ struct ContentView: View {
             .onChange(of: self.model.activeEmail) { activeEmail in
                 guard let activeEmail else { return }
                 withAnimation {
-                    proxy.scrollTo(activeEmail, anchor: .top)
+                    proxy.scrollTo(Self.codexCardID(activeEmail), anchor: .top)
                 }
             }
         }
         .frame(maxWidth: .infinity)
         .frame(height: min(max(self.listContentHeight, 80), Self.maxListHeight))
+    }
+
+    /// Codex and Claude cards often share an email, so Codex cards get their own scroll ID.
+    private static func codexCardID(_ email: String) -> String { "codex|\(email)" }
+
+    private func claudeSection(_ merged: [MergedClaudeAccount]) -> some View {
+        Section {
+            if !self.claudeHidden {
+                if self.model.claudeAccounts.isEmpty && !self.model.isRefreshingClaude {
+                    Text("No Claude Code login found. Run `claude` and sign in, then refresh.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let error = self.model.claudeDesktopError {
+                    WarningLabel(text: error, lineLimit: 4)
+                }
+                ForEach(merged) { account in
+                    self.claudeCard(account)
+                }
+            }
+        } header: {
+            self.accountSectionHeader("Claude", count: merged.count, isHidden: self.$claudeHidden) {
+                Button("Save Current Claude Code", systemImage: "square.and.arrow.down") {
+                    Task { await self.model.saveCurrentClaude() }
+                }
+                Button("Next Claude Code", systemImage: "arrow.right.circle") {
+                    Task { await self.model.nextClaude() }
+                }
+                .disabled(self.model.claudeAccounts.count < 2)
+                Button("Maxing Claude Code", systemImage: "gauge.with.dots.needle.67percent") {
+                    Task { await self.model.maxingClaude() }
+                }
+                .disabled(self.model.claudeRecommendedEmail == nil)
+                Divider()
+                Button("Add Claude Profile", systemImage: "person.badge.plus") {
+                    Task { await self.model.addClaudeProfile() }
+                }
+                .disabled(self.model.busyClaudeDesktopEmail != nil)
+                Button("Next Claude Desktop", systemImage: "arrow.right.circle") {
+                    Task { await self.model.nextClaudeDesktop() }
+                }
+                .disabled(self.model.claudeDesktopAccounts.isEmpty)
+                Button("Maxing Claude Desktop", systemImage: "gauge.with.dots.needle.67percent") {
+                    Task { await self.model.maxingClaudeDesktop() }
+                }
+                .disabled(self.model.claudeDesktopRecommendedEmail == nil)
+                if !self.model.hiddenClaudeProfiles.isEmpty {
+                    Button("Restore Hidden Desktop Profiles", systemImage: "eye") {
+                        Task { await self.model.restoreHiddenClaudeProfiles() }
+                    }
+                    .disabled(!self.model.canRemoveClaudeDesktopAccount)
+                }
+            }
+        }
     }
 
     private func accountSectionHeader<Actions: View>(
@@ -423,44 +424,84 @@ struct ContentView: View {
     private var geminiSection: some View {
         Section {
             if !self.geminiHidden {
+                if self.model.isAddingGeminiAccount {
+                    HStack {
+                        ProgressView().controlSize(.mini)
+                        Text("Finish Google sign-in in your browser")
+                        Spacer()
+                        Button("Cancel") { Task { await self.model.cancelGeminiLogin() } }
+                    }
+                    .font(.caption)
+                }
                 if self.model.isRefreshingGemini && self.model.geminiAccounts.isEmpty {
-                    RefreshingBadge(color: .indigo)
+                    RefreshingBadge()
                 }
                 if let error = self.model.geminiError {
-                    Label(error, systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                    WarningLabel(text: error)
                 }
                 ForEach(self.model.geminiAccounts) { account in
-                    AccountCard(
-                        email: account.title,
-                        isActive: account.email != nil,
-                        isRecommended: false, isBusy: false,
-                        isRefreshing: self.model.isRefreshingGemini,
-                        usageError: nil, session: nil, weekly: nil, credits: nil,
-                        detail: [account.source, account.plan].compactMap { $0 }.joined(separator: " · "),
-                        extraUsage: account.windows.compactMap {
-                            UsageLine(title: $0.title.replacingOccurrences(of: "Gemini ", with: "")
-                                .replacingOccurrences(of: "Claude/GPT ", with: "Claude "),
-                                      remaining: $0.remainingPercent, resetDate: $0.resetDate,
-                                      resetDescription: $0.resetDescription)
-                        },
-                        unavailableUsage: account.windows.filter { $0.remainingPercent == nil }.map(\.title),
-                        isCollapsed: self.isCardHidden("gemini", account.id),
-                        toggleCollapsed: { self.toggleCardHidden("gemini", account.id) })
+                    self.geminiCard(account)
                 }
             }
         } header: {
             self.accountSectionHeader("Gemini", count: self.model.geminiAccounts.count, isHidden: self.$geminiHidden) {
+                Button("Add Gemini Account…", systemImage: "person.badge.plus") {
+                    self.model.startAddingGeminiAccount()
+                }
+                .disabled(!self.model.canModifyGeminiAccounts)
+                Button("Save Current Gemini Account", systemImage: "square.and.arrow.down") {
+                    Task { await self.model.saveCurrentGemini() }
+                }
+                .disabled(!self.model.canModifyGeminiAccounts)
+                Divider()
                 Button("Refresh Gemini", systemImage: "arrow.clockwise") {
                     Task { await self.model.refreshGeminiAccounts() }
                 }
-                .disabled(self.model.isRefreshingGemini)
+                .disabled(!self.model.canModifyGeminiAccounts)
                 Button("Open Antigravity", systemImage: "arrow.up.forward.app") {
                     self.model.openAntigravity()
                 }
             }
         }
+    }
+
+    private func geminiCard(_ account: GeminiAccountSnapshot) -> some View {
+        let lastChecked = !account.isActive && !account.windows.isEmpty
+            ? "Last checked \(account.updatedAt.formatted(.relative(presentation: .numeric)))"
+            : account.source
+        return AccountCard(
+            email: account.title,
+            isActive: account.isActive,
+            isRecommended: false,
+            isBusy: self.model.busyGeminiEmail == account.email,
+            isRefreshing: self.model.isRefreshingGemini,
+            usageError: account.usageError, session: nil, weekly: nil, credits: nil,
+            detail: [lastChecked, account.plan].compactMap { $0 }.joined(separator: " · "),
+            extraUsage: account.windows.compactMap {
+                UsageLine(title: $0.shortTitle, remaining: $0.remainingPercent, resetDate: $0.resetDate,
+                          resetDescription: $0.resetDescription)
+            },
+            unavailableUsage: account.windows.filter { $0.remainingPercent == nil }.map(\.title),
+            isCollapsed: self.isCardHidden("gemini", account.id),
+            toggleCollapsed: { self.toggleCardHidden("gemini", account.id) },
+            openButtons: [CardOpenButton(
+                title: "Open Antigravity", compactTitle: "Open", isActive: account.isActive,
+                isAvailable: account.isSaved,
+                isBusy: self.model.busyGeminiEmail == account.email,
+                isEnabled: self.model.canModifyGeminiAccounts,
+                unavailableHelp: "Save this account first to enable switching")
+            {
+                guard let email = account.email else { return }
+                Task { await self.model.switchGeminiTo(email: email) }
+            }])
+            .help("Opening a saved Gemini account restarts Antigravity and verifies its login.")
+            .contextMenu {
+                Button("Remove Saved Gemini Account", systemImage: "trash", role: .destructive) {
+                    guard let email = account.email else { return }
+                    Task { await self.model.removeSavedGemini(email: email) }
+                }
+                .disabled(!account.isSaved || !self.model.canModifyGeminiAccounts)
+            }
     }
 
     private var hiddenAccountCards: Set<String> {
@@ -513,6 +554,7 @@ struct ContentView: View {
 
     private func claudeCard(_ account: MergedClaudeAccount) -> some View {
         let model = self.model
+        let usage = account.usage
         return AccountCard(
             email: account.email,
             isActive: account.isActive,
@@ -522,13 +564,13 @@ struct ContentView: View {
             isRefreshing: account.matches(model.refreshingClaudeEmail)
                 || account.matches(model.refreshingClaudeDesktopEmail),
             usageError: account.usageError,
-            session: (account.usage?.fiveHour).flatMap {
+            session: (usage?.fiveHour).flatMap {
                 UsageLine(title: "Session", remaining: $0.remainingPercent, resetDate: $0.resetDate)
             },
-            weekly: (account.usage?.sevenDay).flatMap {
+            weekly: (usage?.sevenDay).flatMap {
                 UsageLine(title: "Weekly", remaining: $0.remainingPercent, resetDate: $0.resetDate)
             },
-            credits: (account.usage?.availableResetExpirations(at: Date())).flatMap {
+            credits: (usage?.availableResetExpirations(at: Date())).flatMap {
                 $0.isEmpty ? nil : $0
             },
             detail: account.detail,
@@ -620,6 +662,7 @@ private struct CardOpenButton {
     let isActive: Bool
     let isAvailable: Bool
     let isBusy: Bool
+    var isEnabled = true
     let unavailableHelp: String
     let action: () -> Void
 }
@@ -643,7 +686,7 @@ private struct OpenAppButton: View {
             }
             .buttonStyle(.bordered)
             .controlSize(self.compact ? .mini : .small)
-            .disabled(!self.button.isAvailable || self.button.isActive || self.button.isBusy)
+            .disabled(!self.button.isAvailable || self.button.isActive || self.button.isBusy || !self.button.isEnabled)
             .help(self.helpText)
         }
     }
@@ -658,11 +701,16 @@ private struct OpenAppButton: View {
 private struct TimerCard: View {
     let inputFocus: FocusState<Bool>.Binding
     @State private var input = "00:00:00"
+    /// The last duration set, so Reset still works while the field holds something unparsable.
     @State private var configuredSeconds = 0
     @State private var remainingSeconds = 0
-    @State private var isRunning = false
+    /// When the running countdown ends; `nil` while paused or stopped. Counting toward a date keeps the timer
+    /// right across sleep and slow renders, and nothing ticks while it is stopped.
+    @State private var endDate: Date?
     @State private var alarmSound: NSSound?
     @State private var alarmGeneration = 0
+
+    private var isRunning: Bool { self.endDate != nil }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -676,7 +724,7 @@ private struct TimerCard: View {
                 .frame(width: 88)
                 .disabled(self.isRunning)
                 .onSubmit(self.play)
-            Text(self.countdownText)
+            Text(Self.timeString(self.remainingSeconds))
                 .font(.system(.body, design: .monospaced, weight: .semibold))
                 .monospacedDigit()
                 .foregroundStyle(self.isRunning ? .orange : .secondary)
@@ -684,9 +732,9 @@ private struct TimerCard: View {
             Button(action: self.play) {
                 Image(systemName: "play.fill")
             }
-            .disabled(self.isRunning || (self.remainingSeconds == 0 && self.parsedInput == nil))
+            .disabled(self.isRunning || (self.remainingSeconds == 0 && (self.parsedInput ?? 0) == 0))
             .help("Play")
-            Button(action: { self.isRunning = false }) {
+            Button(action: self.pause) {
                 Image(systemName: "pause.fill")
             }
             .disabled(!self.isRunning)
@@ -699,23 +747,7 @@ private struct TimerCard: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
-            guard self.isRunning else { return }
-            if self.remainingSeconds > 1 {
-                self.remainingSeconds -= 1
-            } else {
-                self.remainingSeconds = 0
-                self.isRunning = false
-                self.alarmGeneration += 1
-                let generation = self.alarmGeneration
-                for second in 0..<3 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(second)) {
-                        guard generation == self.alarmGeneration else { return }
-                        self.playAlarm()
-                    }
-                }
-            }
-        }
+        .task(id: self.endDate) { await self.countDown() }
     }
 
     private var parsedInput: Int? {
@@ -733,22 +765,45 @@ private struct TimerCard: View {
         return hours * 3_600 + minutes * 60 + seconds
     }
 
-    private var countdownText: String {
-        Self.timeString(self.remainingSeconds)
+    /// Updates the display each time the shown second changes, and sounds the alarm at the end.
+    private func countDown() async {
+        guard let endDate = self.endDate else { return }
+        while !Task.isCancelled {
+            let left = endDate.timeIntervalSinceNow
+            guard left > 0 else {
+                self.remainingSeconds = 0
+                self.endDate = nil
+                self.soundAlarm()
+                return
+            }
+            let shown = left.rounded(.up)
+            self.remainingSeconds = Int(shown)
+            // Sleep until the shown value drops by one.
+            try? await Task.sleep(nanoseconds: UInt64((left - (shown - 1) + 0.01) * 1_000_000_000))
+        }
     }
 
     private func play() {
         if self.remainingSeconds == 0 {
             guard self.setDurationFromInput(), self.remainingSeconds > 0 else { return }
-            self.stopAlarm()
         }
-        self.isRunning = true
+        self.stopAlarm()
+        self.endDate = Date().addingTimeInterval(TimeInterval(self.remainingSeconds))
+    }
+
+    private func pause() {
+        guard let endDate = self.endDate else { return }
+        self.remainingSeconds = max(0, Int(endDate.timeIntervalSinceNow.rounded(.up)))
+        self.endDate = nil
     }
 
     private func reset() {
-        guard self.setDurationFromInput() else { return }
-        self.isRunning = false
+        self.endDate = nil
         self.stopAlarm()
+        if !self.setDurationFromInput() {
+            self.input = Self.timeString(self.configuredSeconds)
+            self.remainingSeconds = self.configuredSeconds
+        }
     }
 
     @discardableResult
@@ -762,6 +817,18 @@ private struct TimerCard: View {
 
     private static func timeString(_ totalSeconds: Int) -> String {
         String(format: "%02d:%02d:%02d", totalSeconds / 3_600, (totalSeconds % 3_600) / 60, totalSeconds % 60)
+    }
+
+    /// Plays the alarm three times, one second apart, unless it is stopped first.
+    private func soundAlarm() {
+        self.alarmGeneration += 1
+        let generation = self.alarmGeneration
+        for second in 0..<3 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(second)) {
+                guard generation == self.alarmGeneration else { return }
+                self.playAlarm()
+            }
+        }
     }
 
     private func playAlarm() {
@@ -865,6 +932,8 @@ private struct AccountCard: View {
     let isRecommended: Bool
     let isBusy: Bool
     let isRefreshing: Bool
+    /// False while the card cannot be switched to, for example during a refresh.
+    var isEnabled = true
     let usageError: String?
     let session: UsageLine?
     let weekly: UsageLine?
@@ -888,7 +957,7 @@ private struct AccountCard: View {
                     self.cardContent
                 }
                 .buttonStyle(.plain)
-                .disabled(self.isActive || self.isBusy)
+                .disabled(self.isActive || self.isBusy || !self.isEnabled)
             } else {
                 self.cardContent
             }
@@ -932,15 +1001,13 @@ private struct AccountCard: View {
             } else {
                 VStack(alignment: .leading, spacing: 9) {
                     HStack(spacing: 7) {
-                        Circle()
-                            .fill(self.isActive ? Color.green : Color.secondary.opacity(0.35))
-                            .frame(width: 7, height: 7)
+                        StatusDot(isActive: self.isActive)
                         Text(self.email)
                             .font(.system(.subheadline, design: .rounded, weight: .semibold))
                             .lineLimit(1)
                         Spacer()
                         if self.isRefreshing {
-                            RefreshingBadge(color: .indigo)
+                            RefreshingBadge()
                         } else {
                             if self.isActive {
                                 Badge(text: "ACTIVE", color: .green)
@@ -969,10 +1036,7 @@ private struct AccountCard: View {
                     }
 
                     if let error = self.usageError {
-                        Label(error, systemImage: "exclamationmark.triangle")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                            .lineLimit(2)
+                        WarningLabel(text: error, lineLimit: 2)
                     } else if self.session != nil || self.weekly != nil {
                         HStack(spacing: 10) {
                             self.session
@@ -1033,9 +1097,7 @@ private struct AccountCard: View {
     /// Hidden-card layout: short name plus a ring per quota window; no badges or spinners.
     private var compactRow: some View {
         HStack(spacing: 8) {
-            Circle()
-                .fill(self.isActive ? Color.green : Color.secondary.opacity(0.35))
-                .frame(width: 7, height: 7)
+            StatusDot(isActive: self.isActive)
             Text(Self.shortName(self.email))
                 .font(.system(.subheadline, design: .rounded, weight: .semibold))
                 .lineLimit(1)
@@ -1171,29 +1233,51 @@ private struct Badge: View {
     let color: Color
 
     var body: some View {
-        Text(self.text)
-            .font(.system(size: 8, weight: .bold, design: .rounded))
-            .foregroundStyle(self.color)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 2)
-            .background(Capsule().fill(self.color.opacity(0.13)))
+        Text(self.text).badgeStyle(self.color)
     }
 }
 
 private struct RefreshingBadge: View {
-    let color: Color
-
     var body: some View {
         HStack(spacing: 4) {
             ProgressView()
                 .controlSize(.mini)
             Text("UPDATING")
         }
-        .font(.system(size: 8, weight: .bold, design: .rounded))
-        .foregroundStyle(self.color)
-        .padding(.horizontal, 5)
-        .padding(.vertical, 2)
-        .background(Capsule().fill(self.color.opacity(0.13)))
+        .badgeStyle(.indigo)
+    }
+}
+
+private extension View {
+    func badgeStyle(_ color: Color) -> some View {
+        self
+            .font(.system(size: 8, weight: .bold, design: .rounded))
+            .foregroundStyle(color)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(color.opacity(0.13)))
+    }
+}
+
+private struct StatusDot: View {
+    let isActive: Bool
+
+    var body: some View {
+        Circle()
+            .fill(self.isActive ? Color.green : Color.secondary.opacity(0.35))
+            .frame(width: 7, height: 7)
+    }
+}
+
+private struct WarningLabel: View {
+    let text: String
+    var lineLimit: Int? = nil
+
+    var body: some View {
+        Label(self.text, systemImage: "exclamationmark.triangle")
+            .font(.caption)
+            .foregroundStyle(.orange)
+            .lineLimit(self.lineLimit)
     }
 }
 

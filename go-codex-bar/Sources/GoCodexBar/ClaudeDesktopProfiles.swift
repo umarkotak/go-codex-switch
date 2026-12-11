@@ -124,17 +124,10 @@ struct ClaudeDesktopLauncher: Sendable {
         return instances
     }
 
+    /// Blocks while `ps` runs; call it off the main actor.
     func runningInstances() -> [Instance] {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-axo", "pid=,command="]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = Pipe()
-        guard (try? process.run()) != nil else { return [] }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return Self.parseInstances(psOutput: String(decoding: data, as: UTF8.self))
+        guard let output = try? ProcessRunner.run("/bin/ps", ["-axo", "pid=,command="], timeout: 10) else { return [] }
+        return Self.parseInstances(psOutput: String(decoding: output.stdout, as: UTF8.self))
     }
 
     static func instance(for profile: ClaudeDesktopProfile, in instances: [Instance]) -> Instance? {
@@ -146,33 +139,31 @@ struct ClaudeDesktopLauncher: Sendable {
     }
 
     /// Brings the profile's window forward when it is already running; otherwise starts a new instance.
-    @MainActor
-    func open(_ profile: ClaudeDesktopProfile) throws {
-        if let running = Self.instance(for: profile, in: self.runningInstances()),
-           let app = NSRunningApplication(processIdentifier: running.pid)
-        {
-            app.activate(options: [.activateAllWindows])
-            return
-        }
+    func open(_ profile: ClaudeDesktopProfile) async throws {
+        let launcher = self
+        let running = await Task.detached { Self.instance(for: profile, in: launcher.runningInstances()) }.value
+        if let running, await Self.activate(pid: running.pid) { return }
+
         var arguments = ["-n", "-a", self.applicationURL.path]
         if !profile.isDefault {
             arguments += ["--args", Self.dataDirectoryFlag + profile.dataDirectory.path]
         }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = arguments
-        let errorPipe = Pipe()
-        process.standardError = errorPipe
+        let output: ProcessRunner.Output
         do {
-            try process.run()
-            process.waitUntilExit()
+            output = try await Task.detached { try ProcessRunner.run("/usr/bin/open", arguments, timeout: 30) }.value
         } catch {
             throw ClaudeDesktopLauncherError.launchFailed(error.localizedDescription)
         }
-        guard process.terminationStatus == 0 else {
-            let message = String(decoding: errorPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard output.succeeded else {
+            let message = output.errorText
             throw ClaudeDesktopLauncherError.launchFailed(message.isEmpty ? "open exited with an error" : message)
         }
+    }
+
+    @MainActor
+    private static func activate(pid: Int32) -> Bool {
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
+        app.activate(options: [.activateAllWindows])
+        return true
     }
 }

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -40,7 +41,6 @@ type IDTokenClaims struct {
 
 type SaveResult struct {
 	Email           string
-	SourcePath      string
 	DestinationPath string
 }
 
@@ -51,9 +51,7 @@ type LoadResult struct {
 }
 
 type LogoutResult struct {
-	Email       string
-	SavedPath   string
-	DeletedPath string
+	Email string
 }
 
 type SavedAuthAccount struct {
@@ -91,18 +89,13 @@ func SaveAuth(homeDir string) (SaveResult, error) {
 		return SaveResult{}, err
 	}
 
-	if err := os.MkdirAll(destinationDir, 0o700); err != nil {
-		return SaveResult{}, fmt.Errorf("create %s: %w", destinationDir, err)
-	}
-
 	destinationPath := filepath.Join(destinationDir, email+savedAuthExtension)
-	if err := os.WriteFile(destinationPath, rawAuth, 0o600); err != nil {
+	if err := writeFileAtomic(destinationPath, rawAuth); err != nil {
 		return SaveResult{}, fmt.Errorf("write saved auth file: %w", err)
 	}
 
 	return SaveResult{
 		Email:           email,
-		SourcePath:      sourcePath,
 		DestinationPath: destinationPath,
 	}, nil
 }
@@ -127,11 +120,7 @@ func Logout(homeDir string) (LogoutResult, error) {
 		return LogoutResult{}, fmt.Errorf("delete codex auth file: %w", err)
 	}
 
-	return LogoutResult{
-		Email:       saveResult.Email,
-		SavedPath:   saveResult.DestinationPath,
-		DeletedPath: authPath,
-	}, nil
+	return LogoutResult{Email: saveResult.Email}, nil
 }
 
 func LoadSavedAuthFromHome(index int) (LoadResult, error) {
@@ -170,26 +159,18 @@ func NextSavedAuth(homeDir string) (LoadResult, error) {
 	}
 
 	currentEmail, err := CurrentAuthEmail(homeDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return LoadSavedAuth(homeDir, 1)
-		}
-
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return LoadResult{}, err
 	}
 
+	next := emails[0]
 	for i, email := range emails {
 		if email == currentEmail {
-			nextIndex := i + 2
-			if nextIndex > len(emails) {
-				nextIndex = 1
-			}
-
-			return LoadSavedAuth(homeDir, nextIndex)
+			next = emails[(i+1)%len(emails)]
+			break
 		}
 	}
-
-	return LoadSavedAuth(homeDir, 1)
+	return loadSavedAuthEmail(homeDir, next, currentEmail)
 }
 
 func MaxingSavedAuthFromHome() (LoadResult, error) {
@@ -210,26 +191,19 @@ func MaxingSavedAuth(homeDir string, usageClient CodexUsageClient, now time.Time
 		return LoadResult{}, errors.New("no saved auth accounts")
 	}
 
-	for i := range accounts {
-		authFile, _, err := ReadAuthFile(savedAuthPath(homeDir, accounts[i].Email))
-		if err != nil {
-			accounts[i].UsageError = err.Error()
-			continue
-		}
-
-		usage, err := usageClient.FetchUsage(authFile)
-		if err != nil {
-			accounts[i].UsageError = err.Error()
-			continue
-		}
-		accounts[i].Usage = &usage
-	}
+	fetchAccountUsage(homeDir, accounts, usageClient, false)
 
 	index, err := selectMaxingAccountIndex(accounts, now)
 	if err != nil {
 		return LoadResult{}, err
 	}
-	return LoadSavedAuth(homeDir, index+1)
+	currentEmail := ""
+	for _, account := range accounts {
+		if account.IsActive {
+			currentEmail = account.Email
+		}
+	}
+	return loadSavedAuthEmail(homeDir, accounts[index].Email, currentEmail)
 }
 
 func selectMaxingAccountIndex(accounts []SavedAuthAccount, now time.Time) (int, error) {
@@ -292,12 +266,16 @@ func LoadSavedAuth(homeDir string, index int) (LoadResult, error) {
 		return LoadResult{}, fmt.Errorf("account number %d does not exist", index)
 	}
 
-	targetEmail := emails[index-1]
 	currentEmail, err := CurrentAuthEmail(homeDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return LoadResult{}, err
 	}
+	return loadSavedAuthEmail(homeDir, emails[index-1], currentEmail)
+}
 
+// loadSavedAuthEmail makes the saved login for targetEmail the active one, saving the outgoing login first.
+// Callers pass the email they already read from auth.json so it is parsed only once.
+func loadSavedAuthEmail(homeDir, targetEmail, currentEmail string) (LoadResult, error) {
 	if currentEmail == targetEmail {
 		return LoadResult{
 			Email:         targetEmail,
@@ -317,13 +295,8 @@ func LoadSavedAuth(homeDir string, index int) (LoadResult, error) {
 		return LoadResult{}, fmt.Errorf("read saved auth file: %w", err)
 	}
 
-	codexDir := filepath.Join(homeDir, codexDirName)
-	if err := os.MkdirAll(codexDir, 0o700); err != nil {
-		return LoadResult{}, fmt.Errorf("create %s: %w", codexDir, err)
-	}
-
-	destinationPath := filepath.Join(codexDir, authFileName)
-	if err := os.WriteFile(destinationPath, rawAuth, 0o600); err != nil {
+	destinationPath := filepath.Join(homeDir, codexDirName, authFileName)
+	if err := writeFileAtomic(destinationPath, rawAuth); err != nil {
 		return LoadResult{}, fmt.Errorf("write codex auth file: %w", err)
 	}
 
@@ -357,29 +330,39 @@ func ListSavedAuthAccountsWithUsage(homeDir string, usageClient CodexUsageClient
 		return nil, err
 	}
 
-	for i := range accounts {
-		authFile, _, err := ReadAuthFile(savedAuthPath(homeDir, accounts[i].Email))
-		if err != nil {
-			accounts[i].UsageError = err.Error()
-			continue
-		}
-
-		usage, err := usageClient.FetchUsage(authFile)
-		if err != nil {
-			accounts[i].UsageError = err.Error()
-			continue
-		}
-
-		accounts[i].Usage = &usage
-
-		resetCredits, err := usageClient.FetchResetCredits(authFile)
-		if err != nil {
-			continue
-		}
-		accounts[i].ResetCredits = &resetCredits
-	}
-
+	fetchAccountUsage(homeDir, accounts, usageClient, true)
 	return accounts, nil
+}
+
+// fetchAccountUsage fills in usage (and optionally reset credits) for every account at once, so one slow
+// account does not hold up the rest.
+func fetchAccountUsage(homeDir string, accounts []SavedAuthAccount, usageClient CodexUsageClient, withResetCredits bool) {
+	var wg sync.WaitGroup
+	for i := range accounts {
+		wg.Add(1)
+		go func(account *SavedAuthAccount) {
+			defer wg.Done()
+			authFile, _, err := ReadAuthFile(savedAuthPath(homeDir, account.Email))
+			if err != nil {
+				account.UsageError = err.Error()
+				return
+			}
+
+			usage, err := usageClient.FetchUsage(authFile)
+			if err != nil {
+				account.UsageError = err.Error()
+				return
+			}
+			account.Usage = &usage
+
+			if withResetCredits {
+				if resetCredits, err := usageClient.FetchResetCredits(authFile); err == nil {
+					account.ResetCredits = &resetCredits
+				}
+			}
+		}(&accounts[i])
+	}
+	wg.Wait()
 }
 
 func ListSavedAuthAccounts(homeDir string) ([]SavedAuthAccount, error) {
@@ -414,15 +397,6 @@ func CurrentAuthEmail(homeDir string) (string, error) {
 	}
 
 	return EmailFromIDToken(authFile.Tokens.IDToken)
-}
-
-func ListSavedAuthEmailsFromHome() ([]string, error) {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return nil, fmt.Errorf("find home directory: %w", err)
-	}
-
-	return ListSavedAuthEmails(homeDir)
 }
 
 func ListSavedAuthEmails(homeDir string) ([]string, error) {
@@ -486,26 +460,56 @@ func ReadAuthFile(path string) (AuthFile, []byte, error) {
 	return authFile, rawAuth, nil
 }
 
-func EmailFromIDToken(idToken string) (string, error) {
+// decodeIDTokenClaims reads the (unverified) payload of a JWT into claims.
+func decodeIDTokenClaims(idToken string, claims any) error {
 	parts := strings.Split(idToken, ".")
 	if len(parts) < 2 {
-		return "", errors.New("id_token is not a JWT")
+		return errors.New("id_token is not a JWT")
 	}
 
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return "", fmt.Errorf("decode id_token payload: %w", err)
+		return fmt.Errorf("decode id_token payload: %w", err)
 	}
 
+	if err := json.Unmarshal(payload, claims); err != nil {
+		return fmt.Errorf("parse id_token payload: %w", err)
+	}
+	return nil
+}
+
+func EmailFromIDToken(idToken string) (string, error) {
 	var claims IDTokenClaims
-	if err := json.Unmarshal(payload, &claims); err != nil {
-		return "", fmt.Errorf("parse id_token payload: %w", err)
+	if err := decodeIDTokenClaims(idToken, &claims); err != nil {
+		return "", err
 	}
 
 	email := strings.TrimSpace(claims.Email)
 	if email == "" {
 		return "", errors.New("id_token payload does not contain email")
 	}
+	// The email names saved files, so it must not be able to point outside their folder.
+	if filepath.Base(email) != email || email == "." || email == ".." {
+		return "", fmt.Errorf("id_token email %q is not usable as a file name", email)
+	}
 
 	return email, nil
+}
+
+// writeFileAtomic replaces path with data in one step, readable only by the user, so a crash never leaves a
+// half-written login behind and an existing file with looser permissions is tightened.
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create %s: %w", dir, err)
+	}
+	file, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	if err := writeAndClose(file, data); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
 }

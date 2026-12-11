@@ -4,7 +4,9 @@ enum ClaudeAuthStoreError: LocalizedError {
     case invalidCredentials
     case accountNotFound(String)
     case noSavedAccounts
-    case keychainWriteFailed(Int32)
+    case unusableEmail(String)
+    /// The Keychain did not hold the login after writing it.
+    case keychainNotUpdated
 
     var errorDescription: String? {
         switch self {
@@ -14,8 +16,10 @@ enum ClaudeAuthStoreError: LocalizedError {
             "The saved Claude account \(email) was not found."
         case .noSavedAccounts:
             "No saved Claude accounts were found."
-        case let .keychainWriteFailed(status):
-            "Could not update the Claude Code Keychain item (security exited with \(status))."
+        case let .unusableEmail(email):
+            "The Claude account email \"\(email)\" cannot be used as a file name."
+        case .keychainNotUpdated:
+            "The Claude Code login was not stored in the Keychain. The current login was left as it is."
         }
     }
 }
@@ -87,12 +91,17 @@ struct ClaudeAuthStore: Sendable {
 
     /// The login a plain `claude` uses: the credentials file when present, otherwise the default Keychain item.
     func currentLogin() throws -> LiveClaudeLogin? {
+        try self.currentLogin(keychainItems: self.keychain?.items() ?? [])
+    }
+
+    /// `keychainItems` is one `security dump-keychain` listing, shared by callers that need it more than once.
+    private func currentLogin(keychainItems: [ClaudeCodeKeychain.Item]) throws -> LiveClaudeLogin? {
         if FileManager.default.fileExists(atPath: self.credentialsURL.path) {
             let (credentials, data) = try self.readCredentials(at: self.credentialsURL)
             return LiveClaudeLogin(source: .file(self.credentialsURL), credentials: credentials, data: data, isDefault: true)
         }
         guard let keychain else { return nil }
-        let item = keychain.items().first(where: \.isDefault)
+        let item = keychainItems.first(where: \.isDefault)
             ?? ClaudeCodeKeychain.Item(service: ClaudeCodeKeychain.servicePrefix, account: nil)
         guard let data = keychain.read(item) else { return nil }
         return LiveClaudeLogin(source: .keychain(item), credentials: try Self.decode(data), data: data, isDefault: true)
@@ -101,25 +110,26 @@ struct ClaudeAuthStore: Sendable {
     /// Every signed-in Claude Code login: the current one first, then any custom `CLAUDE_CONFIG_DIR` logins
     /// kept in the Keychain. Unreadable entries are skipped.
     func liveLogins() -> [LiveClaudeLogin] {
+        let items = self.keychain?.items() ?? []
         var logins: [LiveClaudeLogin] = []
-        if let current = try? self.currentLogin() {
+        if let current = try? self.currentLogin(keychainItems: items) {
             logins.append(current)
         }
         guard let keychain else { return logins }
-        for item in keychain.items() where !logins.contains(where: { $0.source == .keychain(item) }) {
-            guard let data = keychain.read(item), let credentials = try? Self.decode(data) else { continue }
+        for item in items where !logins.contains(where: { $0.source == .keychain(item) }) {
             // With a credentials file, the default Keychain item is not what `claude` uses; skip it.
             if item.isDefault, !logins.isEmpty { continue }
+            guard let data = keychain.read(item), let credentials = try? Self.decode(data) else { continue }
             logins.append(LiveClaudeLogin(source: .keychain(item), credentials: credentials, data: data, isDefault: false))
         }
         return logins
     }
 
     func savedData(email: String) -> Data? {
-        try? Data(contentsOf: self.savedURL(for: email))
+        (try? self.savedURL(for: email)).flatMap { try? Data(contentsOf: $0) }
     }
 
-    func listAccounts(activeEmail: String?, activeToken: String?) throws -> [StoredClaudeAccount] {
+    func listAccounts() throws -> [StoredClaudeAccount] {
         guard FileManager.default.fileExists(atPath: self.savedDirectory.path) else { return [] }
         let urls = try FileManager.default.contentsOfDirectory(
             at: self.savedDirectory,
@@ -130,11 +140,8 @@ struct ClaudeAuthStore: Sendable {
             let suffix = ".credentials.json"
             guard url.lastPathComponent.hasSuffix(suffix) else { continue }
             let email = String(url.lastPathComponent.dropLast(suffix.count))
-            guard let credentials = try? self.readCredentials(at: url).credentials else { continue }
-            accounts.append(StoredClaudeAccount(
-                email: email,
-                isActive: email == activeEmail || credentials.accessToken == activeToken,
-                credentials: credentials))
+            guard let (credentials, data) = try? self.readCredentials(at: url) else { continue }
+            accounts.append(StoredClaudeAccount(email: email, credentials: credentials, data: data))
         }
         return accounts.sorted { $0.email < $1.email }
     }
@@ -146,39 +153,39 @@ struct ClaudeAuthStore: Sendable {
 
     func save(_ data: Data, email: String) throws {
         _ = try Self.decode(data)
-        try FileManager.default.createDirectory(
-            at: self.savedDirectory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
-        try self.write(data, to: self.savedURL(for: email))
+        try SecureFile.write(data, to: self.savedURL(for: email))
     }
 
-    @discardableResult
-    func load(email: String, activeEmail: String?) throws -> Bool {
-        if email == activeEmail { return false }
-        let source = self.savedURL(for: email)
-        guard FileManager.default.fileExists(atPath: source.path) else {
-            throw ClaudeAuthStoreError.accountNotFound(email)
-        }
-        try self.activate(Data(contentsOf: source))
-        return true
-    }
-
-    /// Makes `data` the login a plain `claude` uses, in the same place Claude Code keeps it now.
+    /// Makes the Claude login in `data` the one a plain `claude` uses, in the same place Claude Code keeps it now.
+    /// Only the login is swapped: other state in that place (such as MCP server sign-ins) is kept as it is.
     func activate(_ data: Data) throws {
+        try self.activate(data, replacing: try? self.currentLogin())
+    }
+
+    /// `current` is the signed-in login the caller just read, so it is not read again.
+    func activate(_ data: Data, replacing current: LiveClaudeLogin?) throws {
         _ = try Self.decode(data)
-        if let current = try? self.currentLogin(), case let .keychain(item) = current.source, let keychain {
-            try keychain.write(data, to: item)
-            guard let written = keychain.read(item), (try? Self.decode(written))?.accessToken == (try? Self.decode(data))?.accessToken else {
-                throw ClaudeAuthStoreError.keychainWriteFailed(-1)
-            }
+        guard let current else {
+            try self.writeLive(data, to: .file(self.credentialsURL))
             return
         }
-        try FileManager.default.createDirectory(
-            at: self.credentialsURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
-        try self.write(data, to: self.credentialsURL)
+        let merged = (try? ClaudeCredentialsJSON.swappingLogin(into: current.data, from: data)) ?? data
+        try self.writeLive(merged, to: current.source)
+    }
+
+    /// Replaces a signed-in login where it lives (credentials file or Keychain item).
+    func writeLive(_ data: Data, to source: LiveClaudeLogin.Source) throws {
+        let expected = try Self.decode(data).accessToken
+        switch source {
+        case let .keychain(item):
+            guard let keychain else { throw ClaudeAuthStoreError.keychainNotUpdated }
+            try keychain.write(data, to: item)
+            guard let written = keychain.read(item), (try? Self.decode(written))?.accessToken == expected else {
+                throw ClaudeAuthStoreError.keychainNotUpdated
+            }
+        case let .file(url):
+            try SecureFile.write(data, to: url)
+        }
     }
 
     static func decode(_ data: Data) throws -> ClaudeOAuthCredentials {
@@ -197,15 +204,11 @@ struct ClaudeAuthStore: Sendable {
     }
 
     func removeSavedAccount(email: String) throws {
-        try FileManager.default.removeItem(at: self.savedURL(for: email))
+        try FileManager.default.removeItem(at: try self.savedURL(for: email))
     }
 
-    private func savedURL(for email: String) -> URL {
-        self.savedDirectory.appendingPathComponent(email + ".credentials.json")
-    }
-
-    private func write(_ data: Data, to url: URL) throws {
-        try data.write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    private func savedURL(for email: String) throws -> URL {
+        guard SecureFile.isSafeFileName(email) else { throw ClaudeAuthStoreError.unusableEmail(email) }
+        return self.savedDirectory.appendingPathComponent(email + ".credentials.json")
     }
 }

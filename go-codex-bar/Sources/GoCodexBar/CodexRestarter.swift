@@ -81,17 +81,10 @@ enum CodexRestarter {
     }
 
     private static func run(_ executable: String, _ arguments: [String]) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        let errorPipe = Pipe()
-        process.standardError = errorPipe
-        try process.run()
-        let data = errorPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            let detail = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw CodexRestarterError.commandFailed(detail?.isEmpty == false ? detail! : "Command failed: \(executable)")
+        let output = try ProcessRunner.run(executable, arguments, timeout: 120)
+        guard output.succeeded else {
+            let detail = output.errorText
+            throw CodexRestarterError.commandFailed(detail.isEmpty ? "Command failed: \(executable)" : detail)
         }
     }
 }

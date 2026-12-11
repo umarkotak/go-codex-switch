@@ -93,7 +93,7 @@ struct CodexAPI: Sendable {
 
     let session: URLSession
 
-    init(session: URLSession = .shared) {
+    init(session: URLSession = .withoutCookies) {
         self.session = session
     }
 
@@ -199,23 +199,12 @@ struct CodexAPI: Sendable {
     }
 
     private static func refreshError(statusCode: Int, data: Data) -> CodexAPIError {
-        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let errorCode: String? = if let error = object["error"] as? [String: Any] {
-                error["code"] as? String
-            } else if let error = object["error"] as? String {
-                error
-            } else {
-                object["code"] as? String
-            }
-
-            switch errorCode?.lowercased() {
-            case "refresh_token_expired": return .refreshTokenExpired
-            case "refresh_token_reused": return .refreshTokenReused
-            case "invalid_grant", "refresh_token_invalidated": return .refreshTokenRevoked
-            default: break
-            }
+        switch OAuthErrorBody.code(from: data) {
+        case "refresh_token_expired": return .refreshTokenExpired
+        case "refresh_token_reused": return .refreshTokenReused
+        case "invalid_grant", "refresh_token_invalidated": return .refreshTokenRevoked
+        default: return statusCode == 401 ? .refreshTokenExpired : .server(statusCode)
         }
-        return statusCode == 401 ? .refreshTokenExpired : .server(statusCode)
     }
 }
 

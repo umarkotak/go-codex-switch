@@ -13,8 +13,11 @@ struct GeminiLocalServer: Sendable {
 
 struct GeminiAPI: Sendable {
     typealias Command = @Sendable (String, [String], TimeInterval) async throws -> Data
+    typealias Endpoint = (scheme: String, port: Int, token: String?)
+    typealias Loader = @Sendable (URLRequest) async throws -> (Data, URLResponse)
     let command: Command
-    let load: @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    let load: Loader
+    let loginLoad: Loader
     let environment: [String: String]
     private static let delegate = GeminiLocalSessionDelegate()
     private static let session: URLSession = {
@@ -24,16 +27,25 @@ struct GeminiAPI: Sendable {
         config.connectionProxyDictionary = [:]
         return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }()
+    private static let loginSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 120
+        config.timeoutIntervalForResource = 125
+        config.connectionProxyDictionary = [:]
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }()
 
     init(
         command: @escaping Command = { try await GeminiCommand.run($0, $1, timeout: $2) },
         load: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse) = {
             try await GeminiAPI.session.data(for: $0)
-        }, environment: [String: String] = ProcessInfo.processInfo.environment)
+        }, environment: [String: String] = ProcessInfo.processInfo.environment,
+        loginLoad: @escaping Loader = { try await GeminiAPI.loginSession.data(for: $0) })
     {
         self.command = command
         self.load = load
         self.environment = environment
+        self.loginLoad = loginLoad
     }
 
     func fetch(source: GeminiUsageSource) async throws -> [GeminiAccountSnapshot] {
@@ -67,26 +79,13 @@ struct GeminiAPI: Sendable {
     }
 
     private func fetch(server: GeminiLocalServer) async throws -> GeminiAccountSnapshot {
-        var token = server.csrfToken
-        if token == nil {
-            // New desktop releases pass the CSRF token in the child's environment instead of argv.
-            let data = try await self.command("/bin/ps", ["eww", "-p", "\(server.pid)", "-o", "command="], 3)
-            token = Self.environmentToken(String(decoding: data, as: UTF8.self))
-        }
-        guard token != nil || server.kind == .cli else { throw GeminiUsageError.authentication }
-        let listeners = try await self.command(
-            "/usr/sbin/lsof", ["-nP", "-a", "-p", "\(server.pid)", "-iTCP", "-sTCP:LISTEN", "-Fn"], 3)
-        let ports = Self.ports(from: String(decoding: listeners, as: UTF8.self))
+        let endpoints = try await self.endpoints(server: server)
         let source = switch server.kind {
         case .app: "Antigravity"
         case .cli: "agy CLI"
         case .ide: "Antigravity IDE"
         }
         var lastError: Error = GeminiUsageError.noQuota
-        var endpoints = ports.map { (scheme: "https", port: $0, token: token) }
-        if let port = server.extensionPort {
-            endpoints.append((scheme: "http", port: port, token: server.extensionToken ?? token))
-        }
         let deadline = Date().addingTimeInterval(12)
         for endpoint in endpoints {
             guard Date() < deadline else { break }
@@ -109,28 +108,125 @@ struct GeminiAPI: Sendable {
         throw lastError
     }
 
+    private func endpoints(server: GeminiLocalServer) async throws -> [Endpoint] {
+        var token = server.csrfToken
+        if token == nil {
+            // New desktop releases pass the CSRF token in the child's environment instead of argv.
+            let data = try await self.command("/bin/ps", ["eww", "-p", "\(server.pid)", "-o", "command="], 3)
+            token = Self.environmentToken(String(decoding: data, as: UTF8.self))
+        }
+        guard token != nil || server.kind == .cli else { throw GeminiUsageError.authentication }
+        let listeners = try await self.command(
+            "/usr/sbin/lsof", ["-nP", "-a", "-p", "\(server.pid)", "-iTCP", "-sTCP:LISTEN", "-Fn"], 3)
+        let ports = Self.ports(from: String(decoding: listeners, as: UTF8.self))
+        var endpoints = ports.map { (scheme: "https", port: $0, token: token) }
+        if let port = server.extensionPort {
+            endpoints.append((scheme: "http", port: port, token: server.extensionToken ?? token))
+        }
+        return endpoints
+    }
+
     private static func identify(_ snapshot: GeminiAccountSnapshot, pid: Int32) -> GeminiAccountSnapshot {
         GeminiAccountSnapshot(
             id: snapshot.email?.lowercased() ?? "\(snapshot.source)-\(pid)", email: snapshot.email,
             plan: snapshot.plan, source: snapshot.source, windows: snapshot.windows, updatedAt: snapshot.updatedAt)
     }
 
-    private func request(_ method: String, endpoint: (scheme: String, port: Int, token: String?)) async throws -> Data {
+    private func request(_ method: String, endpoint: Endpoint, body: [String: Any]? = nil,
+                         timeout: TimeInterval = 2) async throws -> Data {
         let url = URL(string: "\(endpoint.scheme)://127.0.0.1:\(endpoint.port)/exa.language_server_pb.LanguageServerService/\(method)")!
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
         if let token = endpoint.token { request.setValue(token, forHTTPHeaderField: "X-Codeium-Csrf-Token") }
-        request.httpBody = try JSONSerialization.data(withJSONObject: method == "RetrieveUserQuotaSummary"
+        request.httpBody = try JSONSerialization.data(withJSONObject: body ?? (method == "RetrieveUserQuotaSummary"
             ? ["forceRefresh": true] : ["metadata": ["ideName": "antigravity", "extensionName": "antigravity",
-                                                   "ideVersion": "unknown", "locale": "en"]])
-        let (data, response) = try await self.load(request)
+                                                   "ideVersion": "unknown", "locale": "en"]]))
+        let (data, response) = try await (timeout > 4 ? self.loginLoad : self.load)(request)
         guard let http = response as? HTTPURLResponse else { throw GeminiUsageError.noQuota }
         if http.statusCode == 401 || http.statusCode == 403 { throw GeminiUsageError.authentication }
         guard http.statusCode == 200 else { throw GeminiUsageError.server(http.statusCode) }
         guard data.count <= 1_048_576 else { throw GeminiUsageError.outputLimit }
         return data
+    }
+
+    private func desktopServers() async throws -> [GeminiLocalServer] {
+        let data = try await self.command("/bin/ps", ["-axo", "uid=,pid=,command="], 3)
+        return Self.servers(from: String(decoding: data, as: UTF8.self), uid: getuid()).filter { $0.kind == .app }
+    }
+
+    private func applicationEndpoint() async throws -> Endpoint {
+        for server in try await self.desktopServers() {
+            for endpoint in try await self.endpoints(server: server) {
+                do {
+                    let data = try await self.request("GetAuthStatus", endpoint: endpoint, body: [:])
+                    let root = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                    if root?["authResult"] is [String: Any] { return endpoint }
+                } catch is CancellationError { throw CancellationError() }
+                catch { continue }
+            }
+        }
+        throw GeminiUsageError.notRunning
+    }
+
+    func currentAccountEmail() async throws -> String {
+        let endpoint = try await self.applicationEndpoint()
+        let data = try await self.request("GetUserStatus", endpoint: endpoint)
+        let root = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard let status = root?["userStatus"] as? [String: Any], let email = status["email"] as? String,
+              !email.isEmpty else { throw GeminiAuthError.identityMismatch }
+        return email.lowercased()
+    }
+
+    func verifyAccount(_ email: String, timeout: TimeInterval = 20) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            try Task.checkCancellation()
+            if let current = try? await self.currentAccountEmail() {
+                guard current == email.lowercased() else { throw GeminiAuthError.identityMismatch }
+                return
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        } while Date() < deadline
+        throw GeminiAuthError.appDidNotStart
+    }
+
+    func waitForDesktopExit() async throws {
+        let deadline = Date().addingTimeInterval(5)
+        while try await !self.desktopServers().isEmpty {
+            guard Date() < deadline else { throw GeminiAuthError.appDidNotQuit }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    func requireNoOtherSessions() async throws {
+        let data = try await self.command("/bin/ps", ["-axo", "uid=,pid=,command="], 3)
+        guard !Self.servers(from: String(decoding: data, as: UTF8.self), uid: getuid())
+            .contains(where: { $0.kind != .app }) else { throw GeminiAuthError.otherSessions }
+    }
+
+    func login() async throws -> String {
+        let deadline = Date().addingTimeInterval(15)
+        var endpoint: Endpoint?
+        repeat {
+            try Task.checkCancellation()
+            endpoint = try? await self.applicationEndpoint()
+            if endpoint == nil { try await Task.sleep(for: .milliseconds(250)) }
+        } while endpoint == nil && Date() < deadline
+        guard let endpoint else { throw GeminiUsageError.notRunning }
+        // Login is invoked only by Add Account. Antigravity owns the browser flow and native token storage.
+        let data = try await self.request("Login", endpoint: endpoint, body: ["isGcpTos": false], timeout: 120)
+        let root = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard let result = root?["authResult"] as? [String: Any], result["hasValidAuth"] as? Bool == true else {
+            throw GeminiAuthError.loginFailed
+        }
+        return try await self.currentAccountEmail()
+    }
+
+    func cancelLogin() async throws {
+        let endpoint = try await self.applicationEndpoint()
+        _ = try await self.request("CancelLogin", endpoint: endpoint, body: [:])
     }
 
     func cliPath() -> String? {

@@ -67,9 +67,6 @@ func TestCodexUsageClientFetchUsage(t *testing.T) {
 	if usage.RateLimit.SecondaryWindow == nil || usage.RateLimit.SecondaryWindow.UsedPercent != 12.5 {
 		t.Fatalf("secondary window = %#v, want 12.5%% used", usage.RateLimit.SecondaryWindow)
 	}
-	if usage.Credits == nil || usage.Credits.Balance == nil || *usage.Credits.Balance != 10.5 {
-		t.Fatalf("credits = %#v, want balance 10.5", usage.Credits)
-	}
 }
 
 func TestCodexUsageClientFetchResetCredits(t *testing.T) {
@@ -216,13 +213,13 @@ func TestFormatCodexUsage(t *testing.T) {
 		},
 	}
 
-	got := FormatCodexUsageAt(usage, "", now)
+	got := strings.Join(FormatCodexUsagePartsAt(usage, "", now), " | ")
 	want := "session: 58% left (5h) | weekly: 87.5% left (5d 15h)"
 	if got != want {
 		t.Fatalf("FormatCodexUsage = %q, want %q", got, want)
 	}
 
-	if got := FormatCodexUsage(nil, "boom"); got != "usage unavailable" {
+	if got := strings.Join(FormatCodexUsagePartsAt(nil, "boom", now), " | "); got != "usage unavailable" {
 		t.Fatalf("FormatCodexUsage error = %q, want usage unavailable", got)
 	}
 }
@@ -235,7 +232,7 @@ func TestFormatCodexUsageWithoutResetDate(t *testing.T) {
 		},
 	}
 
-	got := FormatCodexUsageAt(usage, "", time.Unix(1_700_000_000, 0))
+	got := strings.Join(FormatCodexUsagePartsAt(usage, "", time.Unix(1_700_000_000, 0)), " | ")
 	want := "session: 70% left | weekly: 82% left"
 	if got != want {
 		t.Fatalf("FormatCodexUsage = %q, want %q", got, want)

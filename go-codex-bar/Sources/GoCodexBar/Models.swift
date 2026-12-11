@@ -45,10 +45,54 @@ struct ClaudeCredentialsFile: Decodable {
 struct ClaudeOAuthCredentials: Decodable, Sendable {
     let accessToken: String
     let refreshToken: String?
+    /// When the access token stops working (about 8 hours after it was issued).
+    var expiresAt: Date? = nil
+    /// When the refresh token stops working; after that only a new sign-in helps.
+    var refreshTokenExpiresAt: Date? = nil
+    /// Identifies the account without a network call.
+    var accountUUID: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case accessToken
         case refreshToken
+        case expiresAt
+        case refreshTokenExpiresAt
+        case accountUUID = "accountUuid"
+    }
+
+    init(
+        accessToken: String,
+        refreshToken: String?,
+        expiresAt: Date? = nil,
+        refreshTokenExpiresAt: Date? = nil,
+        accountUUID: String? = nil)
+    {
+        self.accessToken = accessToken
+        self.refreshToken = refreshToken
+        self.expiresAt = expiresAt
+        self.refreshTokenExpiresAt = refreshTokenExpiresAt
+        self.accountUUID = accountUUID
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.accessToken = try container.decode(String.self, forKey: .accessToken)
+        self.refreshToken = try container.decodeIfPresent(String.self, forKey: .refreshToken)
+        self.expiresAt = Self.millisecondsDate(container, .expiresAt)
+        self.refreshTokenExpiresAt = Self.millisecondsDate(container, .refreshTokenExpiresAt)
+        self.accountUUID = try? container.decodeIfPresent(String.self, forKey: .accountUUID)
+    }
+
+    /// Claude Code stores times as milliseconds since 1970.
+    private static func millisecondsDate(_ container: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> Date? {
+        guard let millis = try? container.decodeIfPresent(Double.self, forKey: key), millis > 0 else { return nil }
+        return Date(millisecondsSince1970: millis)
+    }
+
+    /// True when the access token is gone or will be within `margin`.
+    func accessTokenExpires(within margin: TimeInterval, now: Date = Date()) -> Bool {
+        guard let expiresAt else { return true }
+        return expiresAt.timeIntervalSince(now) < margin
     }
 }
 
@@ -198,8 +242,8 @@ struct ClaudeUsageWindow: Decodable, Sendable {
 
 struct StoredClaudeAccount: Sendable {
     let email: String
-    let isActive: Bool
     let credentials: ClaudeOAuthCredentials
+    let data: Data
 }
 
 struct ClaudeAccountSnapshot: Identifiable, Sendable {
@@ -217,22 +261,12 @@ struct ClaudeAccountSnapshot: Identifiable, Sendable {
 
 enum ClaudeRecommendationEngine {
     static func recommendedEmail(accounts: [ClaudeAccountSnapshot], now: Date) -> String? {
-        let candidates = accounts.compactMap { account -> (email: String, remaining: Double, reset: Date)? in
-            guard account.usageError == nil,
-                  let window = account.usage?.fiveHour,
-                  let remaining = window.remainingPercent,
-                  let reset = window.resetDate,
-                  reset > now
+        RecommendationEngine.pick(accounts.compactMap { account in
+            guard account.usageError == nil, let window = account.usage?.fiveHour,
+                  let remaining = window.remainingPercent, let reset = window.resetDate
             else { return nil }
             return (account.email, remaining, reset)
-        }
-        guard !candidates.isEmpty else { return nil }
-        let over95 = candidates.filter { $0.remaining > 95 }
-        return (over95.isEmpty ? candidates : over95)
-            .min { lhs, rhs in
-                lhs.reset == rhs.reset ? lhs.email < rhs.email : lhs.reset < rhs.reset
-            }?
-            .email
+        }, now: now)
     }
 }
 
@@ -377,15 +411,21 @@ struct CodexResetStatistics: Decodable, Sendable {
 }
 
 extension ISO8601DateFormatter {
+    // ISO8601DateFormatter is thread-safe, and these run on every render, so they are made once.
+    nonisolated(unsafe) private static let fractional: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    nonisolated(unsafe) private static let wholeSeconds: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
     static func codexDate(from value: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: value) {
-            return date
-        }
-        let seconds = ISO8601DateFormatter()
-        seconds.formatOptions = [.withInternetDateTime]
-        return seconds.date(from: value)
+        self.fractional.date(from: value) ?? self.wholeSeconds.date(from: value)
     }
 }
 
@@ -430,24 +470,28 @@ struct AccountSnapshot: Identifiable, Sendable {
 
 enum RecommendationEngine {
     static func recommendedEmail(accounts: [AccountSnapshot], now: Date) -> String? {
-        let candidates = accounts.compactMap { account -> (email: String, remaining: Double, reset: Date)? in
-            guard account.usageError == nil,
-                  let window = account.primaryWindow,
-                  let reset = window.resetDate,
-                  reset > now
-            else {
-                return nil
-            }
+        self.pick(accounts.compactMap { account in
+            guard account.usageError == nil, let window = account.primaryWindow, let reset = window.resetDate
+            else { return nil }
             return (account.email, window.remainingPercent, reset)
-        }
-        guard !candidates.isEmpty else { return nil }
+        }, now: now)
+    }
 
-        let over95 = candidates.filter { $0.remaining > 95 }
-        return (over95.isEmpty ? candidates : over95)
-            .min { lhs, rhs in
-                if lhs.reset != rhs.reset { return lhs.reset < rhs.reset }
-                return lhs.email < rhs.email
-            }?
+    /// Among session windows that have not reset yet, prefer the nearly untouched ones (over 95% left), then
+    /// the one that resets soonest, so quota that would expire unused gets spent first.
+    static func pick(_ candidates: [(email: String, remaining: Double, reset: Date)], now: Date) -> String? {
+        let open = candidates.filter { $0.reset > now }
+        let fresh = open.filter { $0.remaining > 95 }
+        return (fresh.isEmpty ? open : fresh)
+            .min { lhs, rhs in lhs.reset == rhs.reset ? lhs.email < rhs.email : lhs.reset < rhs.reset }?
             .email
     }
+}
+
+extension Date {
+    init(millisecondsSince1970 millis: Double) {
+        self.init(timeIntervalSince1970: millis / 1000)
+    }
+
+    var millisecondsSince1970: Int64 { Int64((self.timeIntervalSince1970 * 1000).rounded()) }
 }

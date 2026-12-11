@@ -109,7 +109,7 @@ func run(args []string) error {
 		}
 		return nil
 	case "next":
-		noRestart, err := parseNextArgs(args[1:])
+		noRestart, err := parseNoRestartArgs("next", args[1:])
 		if err != nil {
 			return err
 		}
@@ -132,7 +132,7 @@ func run(args []string) error {
 		}
 		return nil
 	case "maxing":
-		noRestart, err := parseMaxingArgs(args[1:])
+		noRestart, err := parseNoRestartArgs("maxing", args[1:])
 		if err != nil {
 			return err
 		}
@@ -323,14 +323,6 @@ func parseLoadArgs(args []string) (int, bool, error) {
 	}
 
 	return index, noRestart, nil
-}
-
-func parseNextArgs(args []string) (bool, error) {
-	return parseNoRestartArgs("next", args)
-}
-
-func parseMaxingArgs(args []string) (bool, error) {
-	return parseNoRestartArgs("maxing", args)
 }
 
 func parseNoRestartArgs(command string, args []string) (bool, error) {

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,20 +35,12 @@ type localProject struct {
 
 // Codex derives the renderer owner from the user and workspace, not the email.
 func projectOwner(auth AuthFile) (string, error) {
-	parts := strings.Split(auth.Tokens.IDToken, ".")
-	if len(parts) < 2 {
-		return "", errors.New("invalid Codex ID token")
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return "", errors.New("invalid Codex ID token")
-	}
 	var claims struct {
 		Auth struct {
 			UserID string `json:"user_id"`
 		} `json:"https://api.openai.com/auth"`
 	}
-	if err := json.Unmarshal(payload, &claims); err != nil || claims.Auth.UserID == "" || auth.Tokens.AccountID == "" {
+	if err := decodeIDTokenClaims(auth.Tokens.IDToken, &claims); err != nil || claims.Auth.UserID == "" || auth.Tokens.AccountID == "" {
 		return "", errors.New("Codex login is missing a user or workspace ID")
 	}
 	identity, err := json.Marshal([2]string{claims.Auth.UserID, auth.Tokens.AccountID})

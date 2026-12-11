@@ -13,11 +13,15 @@ final class AppModel: ObservableObject {
     @Published private(set) var geminiAccounts: [GeminiAccountSnapshot] = []
     @Published private(set) var geminiError: String?
     @Published private(set) var isRefreshingGemini = false
+    @Published private(set) var busyGeminiEmail: String?
+    @Published private(set) var isAddingGeminiAccount = false
     @Published private(set) var recommendedEmail: String?
     @Published private(set) var codexResetStatus: CodexResetsResponse?
     @Published private(set) var codexResetStatusError: CodexResetStatusError?
+    /// Codex accounts are being refreshed.
     @Published private(set) var isRefreshing = false
-    @Published private(set) var isRefreshingCodexResetStatus = false
+    @Published private(set) var isRefreshingClaude = false
+    @Published private(set) var isRefreshingClaudeDesktop = false
     @Published private(set) var isRefreshingExpired = false
     @Published private(set) var refreshingEmail: String?
     @Published private(set) var refreshingClaudeEmail: String?
@@ -32,19 +36,38 @@ final class AppModel: ObservableObject {
     private let api: CodexAPI
     private let claudeAuthStore: ClaudeAuthStore
     private let claudeAPI: ClaudeAPI
+    private let claudeTokenRefresher: ClaudeTokenRefresher
     private let claudeDesktopProfiles: ClaudeDesktopProfileStore
     private let claudeDesktopLauncher: ClaudeDesktopLauncher
-    private var claudeDesktopProfileByEmail: [String: ClaudeDesktopProfile] = [:]
-    /// Signed-in Claude Code logins that have no saved copy, so switching to them still works.
-    private var claudeLiveDataByEmail: [String: Data] = [:]
-    @Published private(set) var claudeRefreshCount = 0
-    @Published private(set) var claudeDesktopRefreshCount = 0
-    private static let hiddenClaudeProfilesKey = "hiddenClaudeDesktopProfiles"
-    @Published private(set) var hiddenClaudeProfiles =
-        UserDefaults.standard.stringArray(forKey: hiddenClaudeProfilesKey) ?? []
     private let claudeWebAPI: ClaudeWebAPI
     private let codexResetsAPI: CodexResetsAPI
     private let geminiAPI: GeminiAPI
+    private let geminiAuthStore: GeminiAuthStore
+    private var geminiLoginTask: Task<Void, Never>?
+
+    private let codexRefresh = SerialRefresh()
+    private let claudeRefresh = SerialRefresh()
+    private let claudeDesktopRefresh = SerialRefresh()
+    private var lastAutomaticRefresh: Date?
+
+    private var claudeDesktopProfileByEmail: [String: ClaudeDesktopProfile] = [:]
+    private static let hiddenClaudeProfilesKey = "hiddenClaudeDesktopProfiles"
+    @Published private(set) var hiddenClaudeProfiles =
+        UserDefaults.standard.stringArray(forKey: hiddenClaudeProfilesKey) ?? []
+
+    /// Signed-in Claude Code logins by email, so switching to one without a saved copy still works.
+    private var claudeLiveDataByEmail: [String: Data] = [:]
+    /// Account emails already looked up, by Claude account ID, so each refresh does not ask again.
+    private var claudeEmailByAccountUUID: [String: String] = [:]
+    /// Held while signed-in Claude Code logins are read and replaced (renewal, switch), so those never interleave.
+    private let claudeLoginLock = AsyncLock()
+    /// Renewals by the fingerprint of the refresh token they spend. A finished renewal stays here, so a caller
+    /// still holding the old token gets the renewed login instead of spending that token a second time.
+    private var claudeRenewals: [String: Task<Data, Error>] = [:]
+    /// Refresh tokens the server rejected for good. Retrying them cannot work.
+    private var claudeDeadRefreshTokens: Set<String> = []
+    /// Recent renewal failures that may pass, so opening the menu does not retry every time.
+    private var claudeRenewalFailures: [String: (at: Date, error: Error)] = [:]
 
     init(
         authStore: AuthStore = AuthStore(),
@@ -55,56 +78,188 @@ final class AppModel: ObservableObject {
         claudeDesktopLauncher: ClaudeDesktopLauncher = ClaudeDesktopLauncher(),
         claudeWebAPI: ClaudeWebAPI = ClaudeWebAPI(),
         codexResetsAPI: CodexResetsAPI = CodexResetsAPI(),
-        geminiAPI: GeminiAPI = GeminiAPI())
+        geminiAPI: GeminiAPI = GeminiAPI(),
+        geminiAuthStore: GeminiAuthStore = GeminiAuthStore(),
+        claudeTokenRefresher: ClaudeTokenRefresher = ClaudeTokenRefresher())
     {
         self.authStore = authStore
         self.api = api
         self.claudeAuthStore = claudeAuthStore
         self.claudeAPI = claudeAPI
+        self.claudeTokenRefresher = claudeTokenRefresher
         self.claudeDesktopProfiles = claudeDesktopProfiles
         self.claudeDesktopLauncher = claudeDesktopLauncher
         self.claudeWebAPI = claudeWebAPI
         self.codexResetsAPI = codexResetsAPI
         self.geminiAPI = geminiAPI
+        self.geminiAuthStore = geminiAuthStore
     }
 
-    var activeEmail: String? { self.accounts.first(where: \ .isActive)?.email }
-    var activeClaudeEmail: String? { self.claudeAccounts.first(where: \ .isActive)?.email }
-    var activeClaudeDesktopEmail: String? { self.claudeDesktopAccounts.first(where: \ .isActive)?.email }
+    var activeEmail: String? { self.accounts.first(where: \.isActive)?.email }
+    var activeClaudeEmail: String? { self.claudeAccounts.first(where: \.isActive)?.email }
+
+    var isRefreshingAny: Bool {
+        self.isRefreshing || self.isRefreshingClaude || self.isRefreshingClaudeDesktop || self.isRefreshingGemini
+    }
 
     var menuBarIcon: String {
         if self.isRefreshing { return "arrow.triangle.2.circlepath" }
-        if self.accounts.contains(where: { $0.primaryWindow?.remainingPercent ?? 0 < 10 }) {
+        // Accounts whose usage has not loaded are not counted as low.
+        if self.accounts.contains(where: { ($0.primaryWindow?.remainingPercent).map { $0 < 10 } ?? false }) {
             return "bolt.trianglebadge.exclamationmark.fill"
         }
         return "bolt.horizontal.circle.fill"
     }
 
+    // MARK: - Refresh
+
+    /// Refreshes every provider at once.
     func refresh() async {
+        self.lastAutomaticRefresh = Date()
+        async let codex: Void = self.refreshCodexAccounts()
         async let claude: Void = self.refreshClaudeAccounts()
         async let desktop: Void = self.refreshClaudeDesktopAccounts()
         async let gemini: Void = self.refreshGeminiAccounts()
-        await self.refreshCodexAccounts()
-        await claude
-        await desktop
-        await gemini
+        _ = await (codex, claude, desktop, gemini)
     }
 
+    /// Refreshes when the panel opens, unless that happened moments ago (focus also returns to the panel after
+    /// an alert or a file dialog closes).
+    func refreshIfStale() async {
+        if let last = self.lastAutomaticRefresh, Date().timeIntervalSince(last) < 10 { return }
+        await self.refresh()
+    }
+
+    // MARK: - Gemini
+
     func refreshGeminiAccounts() async {
-        guard !self.isRefreshingGemini else { return }
+        guard self.canModifyGeminiAccounts else { return }
         self.isRefreshingGemini = true
         defer { self.isRefreshingGemini = false }
+        let store = self.geminiAuthStore
+        var profiles: [GeminiCredentialProfile] = []
+        var errorMessage: String?
         do {
-            self.geminiAccounts = try await self.geminiAPI.fetch(source: .auto)
-            self.geminiError = nil
-        } catch is CancellationError {
-            return
+            profiles = try await Task.detached { try store.savedProfiles() }.value
         } catch {
-            // An account may have changed since the previous refresh; never leave its quota looking current.
-            self.geminiAccounts = []
-            self.geminiError = (error as? GeminiUsageError)?.localizedDescription
+            errorMessage = "Could not read saved Gemini accounts from Keychain."
+        }
+        var live: [GeminiAccountSnapshot] = []
+        do {
+            live = try await self.geminiAPI.fetch(source: .auto)
+        } catch is CancellationError { return
+        } catch {
+            errorMessage = errorMessage ?? (error as? GeminiUsageError)?.localizedDescription
                 ?? "Could not check Gemini usage. Open Antigravity or sign in with `agy`, then refresh."
         }
+        let savedEmails = Set(profiles.map(\.email))
+        var values = live.map { account in
+            var value = account
+            value.isActive = value.source == "Antigravity" && value.email != nil
+            value.isSaved = value.email.map { savedEmails.contains($0.lowercased()) } ?? false
+            return value
+        }
+        for profile in profiles where !values.contains(where: { $0.email?.lowercased() == profile.email }) {
+            var value = self.geminiAccounts.first { $0.email?.lowercased() == profile.email }
+                ?? GeminiAccountSnapshot(id: profile.email, email: profile.email, plan: nil, source: "Saved account",
+                                         windows: [], updatedAt: Date(), usageError: "Open this account to check usage.")
+            value.isActive = false
+            value.isSaved = true
+            values.append(value)
+        }
+        self.geminiAccounts = values.filter(\.isActive) + values.filter { !$0.isActive }
+        self.geminiError = errorMessage
+    }
+
+    var canModifyGeminiAccounts: Bool {
+        !self.isRefreshingGemini && self.busyGeminiEmail == nil && !self.isAddingGeminiAccount
+    }
+
+    func saveCurrentGemini() async {
+        guard self.canModifyGeminiAccounts else { return }
+        self.busyGeminiEmail = "current"
+        defer { self.busyGeminiEmail = nil }
+        let store = self.geminiAuthStore
+        do {
+            let email = try await self.geminiAPI.currentAccountEmail()
+            guard let profile = try await Task.detached(operation: { try store.current() }).value,
+                  profile.email == email else { throw GeminiAuthError.identityMismatch }
+            try await Task.detached { try store.save(profile) }.value
+            self.statusMessage = "Saved Gemini account \(email)"
+            self.busyGeminiEmail = nil
+            await self.refreshGeminiAccounts()
+        } catch { self.errorMessage = error.localizedDescription }
+    }
+
+    func switchGeminiTo(email: String) async {
+        guard self.canModifyGeminiAccounts else { return }
+        self.busyGeminiEmail = email
+        defer { self.busyGeminiEmail = nil }
+        let api = self.geminiAPI
+        let store = self.geminiAuthStore
+        let app = GeminiAppController()
+        do {
+            try await api.requireNoOtherSessions()
+            let current = try await Task.detached(operation: { try store.current() }).value
+            try await app.launch()
+            if let current { try await api.verifyAccount(current.email) }
+            try await GeminiAccountSwitcher.switchAccount(to: email, from: current?.email, store: store, stop: {
+                try await app.stop()
+                try await api.waitForDesktopExit()
+            }, launch: { try await app.launch() }, verify: { try await api.verifyAccount($0) })
+            self.statusMessage = "Opened Antigravity as \(email)"
+        } catch { self.errorMessage = error.localizedDescription }
+        self.busyGeminiEmail = nil
+        await self.refreshGeminiAccounts()
+    }
+
+    func startAddingGeminiAccount() {
+        guard self.canModifyGeminiAccounts else { return }
+        self.isAddingGeminiAccount = true
+        self.geminiLoginTask = Task { await self.addGeminiAccount() }
+    }
+
+    private func addGeminiAccount() async {
+        defer { self.isAddingGeminiAccount = false; self.geminiLoginTask = nil }
+        let store = self.geminiAuthStore
+        do {
+            try await self.geminiAPI.requireNoOtherSessions()
+            try await GeminiAppController().launch()
+            if let current = try await Task.detached(operation: { try store.current() }).value {
+                try await self.geminiAPI.verifyAccount(current.email)
+                try await Task.detached { try store.save(current) }.value
+            }
+            let email = try await self.geminiAPI.login()
+            try Task.checkCancellation()
+            guard let profile = try await Task.detached(operation: { try store.current() }).value,
+                  profile.email == email else { throw GeminiAuthError.identityMismatch }
+            try await Task.detached { try store.save(profile) }.value
+            self.statusMessage = "Added Gemini account \(email)"
+        } catch is CancellationError {
+            self.statusMessage = "Gemini sign-in canceled."
+        } catch { self.errorMessage = (error as? GeminiAuthError)?.localizedDescription
+            ?? "Gemini sign-in did not complete. Finish sign-in in Antigravity, then save the current account." }
+        self.isAddingGeminiAccount = false
+        // This task may have been cancelled; refresh in a fresh task so the list still updates.
+        await Task { await self.refreshGeminiAccounts() }.value
+    }
+
+    func cancelGeminiLogin() async {
+        guard self.isAddingGeminiAccount else { return }
+        do { try await self.geminiAPI.cancelLogin() }
+        catch { self.errorMessage = "Could not cancel Antigravity's browser sign-in. Close its login tab if it remains open." }
+        self.geminiLoginTask?.cancel()
+    }
+
+    func removeSavedGemini(email: String) async {
+        guard self.canModifyGeminiAccounts else { return }
+        self.busyGeminiEmail = email
+        defer { self.busyGeminiEmail = nil }
+        let store = self.geminiAuthStore
+        do { try await Task.detached { try store.removeSaved(email: email) }.value }
+        catch { self.errorMessage = error.localizedDescription }
+        self.busyGeminiEmail = nil
+        await self.refreshGeminiAccounts()
     }
 
     func openAntigravity() {
@@ -115,15 +270,20 @@ final class AppModel: ObservableObject {
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
     }
 
-    private func refreshCodexAccounts() async {
-        guard !self.isRefreshing else { return }
+    // MARK: - Codex
+
+    /// With `fresh`, a refresh already running is followed by another, so a change just made shows up.
+    private func refreshCodexAccounts(fresh: Bool = false) async {
+        await self.codexRefresh.run(fresh: fresh) { await self.performCodexRefresh() }
+    }
+
+    private func performCodexRefresh() async {
         self.isRefreshing = true
         defer {
             self.isRefreshing = false
             self.refreshingEmail = nil
         }
-
-        await self.refreshCodexResetStatus()
+        async let resetStatus: Void = self.refreshCodexResetStatus()
 
         do {
             let stored = try self.authStore.listAccounts()
@@ -137,16 +297,9 @@ final class AppModel: ObservableObject {
                     resetCredits: previous?.resetCredits,
                     usageError: nil)
             }
-            // Refresh one account at a time. The active account always goes first so
-            // opening the panel shows the currently selected account as soon as possible.
-            let refreshOrder = stored.indices.sorted { lhs, rhs in
-                if stored[lhs].isActive != stored[rhs].isActive {
-                    return stored[lhs].isActive
-                }
-                return lhs < rhs
-            }
             self.accounts = values
-            for index in refreshOrder {
+            // One account at a time, the active one first, so it shows as soon as possible.
+            for index in Self.activeFirst(stored.indices, isActive: { stored[$0].isActive }) {
                 let account = stored[index]
                 self.refreshingEmail = account.email
                 do {
@@ -158,8 +311,6 @@ final class AppModel: ObservableObject {
                 values[index].resetCredits = try? await self.api.fetchResetCredits(auth: account.auth)
                 self.accounts = values
             }
-            self.refreshingEmail = nil
-            self.accounts = values
             self.recommendedEmail = RecommendationEngine.recommendedEmail(accounts: values, now: Date())
             if values.isEmpty {
                 self.statusMessage = "No saved accounts yet. Sign in to Codex, then choose Save Current."
@@ -167,17 +318,10 @@ final class AppModel: ObservableObject {
         } catch {
             self.errorMessage = error.localizedDescription
         }
-    }
-
-    func refreshOnOpen() async {
-        await self.refresh()
+        await resetStatus
     }
 
     private func refreshCodexResetStatus() async {
-        guard !self.isRefreshingCodexResetStatus else { return }
-        self.isRefreshingCodexResetStatus = true
-        defer { self.isRefreshingCodexResetStatus = false }
-
         do {
             self.codexResetStatus = try await self.codexResetsAPI.fetchStatus()
             self.codexResetStatusError = nil
@@ -194,310 +338,8 @@ final class AppModel: ObservableObject {
         self.codexResetStatusError = nil
     }
 
-    func refreshClaudeAccounts() async {
-        self.claudeRefreshCount += 1
-        defer {
-            self.claudeRefreshCount -= 1
-            self.refreshingClaudeEmail = nil
-        }
-        let store = self.claudeAuthStore
-        // `security` runs as a child process; keep it off the main thread.
-        let live = await Task.detached { store.liveLogins() }.value
-
-        struct Entry {
-            let email: String
-            var isActive: Bool
-            var credentials: ClaudeOAuthCredentials
-            var detail: String
-            var isSaved: Bool
-        }
-        var entries: [Entry] = []
-        var liveData: [String: Data] = [:]
-        var activeEmail: String?
-        var activeToken: String?
-
-        for (index, login) in live.enumerated() {
-            let fetched = try? await self.claudeAPI.fetchEmail(credentials: login.credentials)
-            let email = (fetched?.isEmpty == false ? fetched : nil) ?? "Claude Code login \(index + 1)"
-            guard !entries.contains(where: { $0.email == email }) else { continue }
-            if login.isDefault {
-                activeEmail = email
-                activeToken = login.credentials.accessToken
-            }
-            liveData[email] = login.data
-            entries.append(Entry(
-                email: email,
-                isActive: login.isDefault,
-                credentials: login.credentials,
-                detail: login.label,
-                isSaved: false))
-        }
-
-        do {
-            let stored = try store.listAccounts(activeEmail: activeEmail, activeToken: activeToken)
-            for account in stored {
-                if let index = entries.firstIndex(where: { $0.email == account.email }) {
-                    entries[index].isSaved = true
-                    entries[index].detail += " · saved"
-                } else {
-                    entries.append(Entry(
-                        email: account.email,
-                        isActive: account.isActive,
-                        credentials: account.credentials,
-                        detail: "Saved",
-                        isSaved: true))
-                }
-            }
-        } catch {
-            self.errorMessage = error.localizedDescription
-        }
-
-        self.claudeLiveDataByEmail = liveData
-        let previousByEmail = Dictionary(
-            self.claudeAccounts.map { ($0.email, $0) },
-            uniquingKeysWith: { first, _ in first })
-        var values = entries.map { entry in
-            ClaudeAccountSnapshot(
-                email: entry.email,
-                isActive: entry.isActive,
-                usage: previousByEmail[entry.email]?.usage,
-                usageError: nil,
-                detail: entry.detail,
-                isSaved: entry.isSaved)
-        }
-        // Match Codex refresh behavior: active first, then each remaining account.
-        let refreshOrder = entries.indices.sorted { lhs, rhs in
-            entries[lhs].isActive != entries[rhs].isActive ? entries[lhs].isActive : lhs < rhs
-        }
-        self.claudeAccounts = values
-        for index in refreshOrder {
-            self.refreshingClaudeEmail = entries[index].email
-            do {
-                values[index].usage = try await self.claudeAPI.fetchUsage(credentials: entries[index].credentials)
-                values[index].usageError = nil
-            } catch {
-                values[index].usageError = error.localizedDescription
-            }
-            self.claudeAccounts = values
-        }
-        self.refreshingClaudeEmail = nil
-        self.claudeAccounts = values
-        self.claudeRecommendedEmail = values.isEmpty
-            ? nil
-            : ClaudeRecommendationEngine.recommendedEmail(accounts: values, now: Date())
-    }
-
-    /// Every Claude desktop profile (the normal Claude folder plus the ones created here) is read for its
-    /// signed-in account and quota. This is independent of Claude Code.
-    func refreshClaudeDesktopAccounts() async {
-        self.claudeDesktopRefreshCount += 1
-        defer {
-            self.claudeDesktopRefreshCount -= 1
-            self.refreshingClaudeDesktopEmail = nil
-        }
-        self.claudeDesktopError = nil
-        let profiles = self.claudeDesktopProfiles.listProfiles().filter {
-            !self.hiddenClaudeProfiles.contains($0.name)
-        }
-        guard !profiles.isEmpty else {
-            self.claudeDesktopAccounts = []
-            self.claudeDesktopRecommendedEmail = nil
-            self.claudeDesktopProfileByEmail = [:]
-            return
-        }
-
-        let instances = self.claudeDesktopLauncher.runningInstances()
-        let previousByEmail = Dictionary(
-            self.claudeDesktopAccounts.map { ($0.email, $0) },
-            uniquingKeysWith: { first, _ in first })
-        var values: [ClaudeAccountSnapshot] = []
-        var profileByEmail: [String: ClaudeDesktopProfile] = [:]
-        var desktopErrors: [String] = []
-
-        for profile in profiles {
-            let sessionKeys: [String]
-            do {
-                sessionKeys = try ClaudeDesktopSessionReader(dataDirectory: profile.dataDirectory).readSessionKeys()
-            } catch ClaudeDesktopSessionError.cookieStoreMissing, ClaudeDesktopSessionError.noSessionKey {
-                continue // Not signed in yet (for example, a profile whose sign-in is still in progress).
-            } catch {
-                desktopErrors.append("\(profile.name): \(error.localizedDescription)")
-                continue
-            }
-
-            let knownEmail = self.claudeDesktopProfileByEmail.first { $0.value.name == profile.name }?.key
-            self.refreshingClaudeDesktopEmail = knownEmail
-            // Newest sign-in first; an older account's cookie can linger in the same profile.
-            var sessionKey = sessionKeys[0]
-            var fetchedEmail: String?
-            for candidate in sessionKeys {
-                if let email = try? await self.claudeWebAPI.fetchEmail(sessionKey: candidate) {
-                    sessionKey = candidate
-                    fetchedEmail = email
-                    break
-                }
-            }
-            let email = fetchedEmail ?? knownEmail ?? "Claude (\(profile.name))"
-            guard profileByEmail[email] == nil else { continue } // Two profiles signed in to one account.
-
-            var snapshot = ClaudeAccountSnapshot(
-                email: email,
-                isActive: ClaudeDesktopLauncher.instance(for: profile, in: instances) != nil,
-                usage: previousByEmail[email]?.usage,
-                usageError: nil,
-                detail: "Profile: \(profile.name)")
-            profileByEmail[email] = profile
-            self.refreshingClaudeDesktopEmail = email
-
-            do {
-                snapshot.usage = try await self.claudeWebAPI.fetchUsage(sessionKey: sessionKey)
-            } catch {
-                snapshot.usageError = error.localizedDescription
-            }
-            values.append(snapshot)
-        }
-
-        // Keep existing cards visible until every desktop profile has been checked.
-        self.claudeDesktopProfileByEmail = profileByEmail
-        self.claudeDesktopAccounts = values
-        self.claudeDesktopRecommendedEmail = values.isEmpty
-            ? nil
-            : ClaudeRecommendationEngine.recommendedEmail(accounts: values, now: Date())
-        self.claudeDesktopError = desktopErrors.isEmpty ? nil : desktopErrors.joined(separator: "\n")
-    }
-
-    /// Creates a new empty Claude profile and opens it so the next account can be signed in.
-    func addClaudeProfile() async {
-        guard self.busyClaudeDesktopEmail == nil else { return }
-        do {
-            let profile = try self.claudeDesktopProfiles.createProfile(named: self.claudeDesktopProfiles.nextProfileName())
-            try self.claudeDesktopLauncher.open(profile)
-            self.statusMessage = "Opened a new Claude window. Sign in with the emailed code, then reopen this menu."
-        } catch {
-            self.errorMessage = error.localizedDescription
-        }
-    }
-
-    func switchClaudeDesktopTo(email: String) async {
-        guard self.busyClaudeDesktopEmail == nil else { return }
-        guard let profile = self.claudeDesktopProfileByEmail[email] else {
-            self.errorMessage = "No Claude profile was found for \(email)."
-            return
-        }
-        self.busyClaudeDesktopEmail = email
-        defer { self.busyClaudeDesktopEmail = nil }
-        do {
-            try self.claudeDesktopLauncher.open(profile)
-            self.statusMessage = "Opened Claude as \(email)"
-            try? await Task.sleep(for: .seconds(2))
-            await self.refreshClaudeDesktopAccounts()
-        } catch {
-            self.errorMessage = error.localizedDescription
-        }
-    }
-
-    func nextClaudeDesktop() async {
-        guard !self.claudeDesktopAccounts.isEmpty else {
-            self.errorMessage = "No Claude desktop accounts were found."
-            return
-        }
-        let target: ClaudeAccountSnapshot
-        if let activeIndex = self.claudeDesktopAccounts.firstIndex(where: \ .isActive) {
-            target = self.claudeDesktopAccounts[(activeIndex + 1) % self.claudeDesktopAccounts.count]
-        } else {
-            target = self.claudeDesktopAccounts[0]
-        }
-        await self.switchClaudeDesktopTo(email: target.email)
-    }
-
-    func maxingClaudeDesktop() async {
-        guard let email = self.claudeDesktopRecommendedEmail else {
-            self.errorMessage = "No Claude desktop account has usable session quota data."
-            return
-        }
-        await self.switchClaudeDesktopTo(email: email)
-    }
-
-    func refreshActiveClaudeUsage() async {
-        guard self.busyClaudeEmail == nil,
-              let activeEmail = self.activeClaudeEmail,
-              let index = self.claudeAccounts.firstIndex(where: { $0.email == activeEmail })
-        else {
-            await self.refreshClaudeAccounts()
-            return
-        }
-
-        self.claudeRefreshCount += 1
-        defer { self.claudeRefreshCount -= 1 }
-        do {
-            guard let credentials = try self.claudeAuthStore.currentCredentials() else {
-                await self.refreshClaudeAccounts()
-                return
-            }
-            do {
-                self.claudeAccounts[index].usage = try await self.claudeAPI.fetchUsage(credentials: credentials)
-                self.claudeAccounts[index].usageError = nil
-            } catch {
-                self.claudeAccounts[index].usageError = error.localizedDescription
-            }
-            self.claudeRecommendedEmail = ClaudeRecommendationEngine.recommendedEmail(
-                accounts: self.claudeAccounts,
-                now: Date())
-        } catch {
-            self.errorMessage = error.localizedDescription
-        }
-    }
-
-    func refreshActiveUsage() async {
-        guard !self.isRefreshing, !self.isRefreshingExpired, self.busyEmail == nil else { return }
-
-        do {
-            guard let active = try self.authStore.currentAccount() else { return }
-            guard active.email == self.activeEmail,
-                  self.accounts.contains(where: { $0.email == active.email })
-            else {
-                await self.refresh()
-                return
-            }
-
-            self.isRefreshing = true
-            defer { self.isRefreshing = false }
-
-            let usageResult: Result<UsageResponse, Error>
-            do {
-                usageResult = .success(try await self.api.fetchUsage(auth: active.auth))
-            } catch {
-                usageResult = .failure(error)
-            }
-
-            guard try self.authStore.currentEmail() == active.email,
-                  let currentIndex = self.accounts.firstIndex(where: { $0.email == active.email })
-            else {
-                self.isRefreshing = false
-                await self.refresh()
-                return
-            }
-            switch usageResult {
-            case let .success(usage):
-                self.accounts[currentIndex].usage = usage
-                self.accounts[currentIndex].usageError = nil
-            case let .failure(error):
-                self.accounts[currentIndex].usageError = error.localizedDescription
-            }
-            self.recommendedEmail = RecommendationEngine.recommendedEmail(
-                accounts: self.accounts,
-                now: Date())
-        } catch {
-            self.errorMessage = error.localizedDescription
-        }
-    }
-
     var canRemoveCodexAccount: Bool {
         !self.isRefreshing && !self.isRefreshingExpired && self.busyEmail == nil
-    }
-
-    var canRemoveClaudeAccount: Bool {
-        self.claudeRefreshCount == 0 && self.busyClaudeEmail == nil
     }
 
     func removeCodexAccount(email: String) {
@@ -511,61 +353,11 @@ final class AppModel: ObservableObject {
         }
     }
 
-    var canRemoveClaudeDesktopAccount: Bool {
-        self.claudeDesktopRefreshCount == 0 && self.busyClaudeDesktopEmail == nil
-    }
-
-    func removeClaudeAccount(email: String) {
-        guard self.canRemoveClaudeAccount,
-              let index = self.claudeAccounts.firstIndex(where: { $0.email == email }),
-              self.claudeAccounts[index].isSaved
-        else { return }
-        do {
-            try self.claudeAuthStore.removeSavedAccount(email: email)
-            if self.claudeLiveDataByEmail[email] != nil {
-                // Still signed in; only the saved copy is gone.
-                self.claudeAccounts[index].isSaved = false
-                self.claudeAccounts[index].detail = self.claudeAccounts[index].detail?
-                    .replacingOccurrences(of: " · saved", with: "")
-                return
-            }
-            self.claudeAccounts.removeAll { $0.email == email }
-            self.claudeRecommendedEmail = ClaudeRecommendationEngine.recommendedEmail(
-                accounts: self.claudeAccounts, now: Date())
-        } catch {
-            self.errorMessage = error.localizedDescription
-        }
-    }
-
-    /// Hides the desktop profile from the list. The profile folder and its sign-in stay on disk.
-    func removeClaudeDesktopAccount(email: String) {
-        guard self.canRemoveClaudeDesktopAccount,
-              self.claudeDesktopAccounts.contains(where: { $0.email == email }),
-              let profile = self.claudeDesktopProfileByEmail[email]
-        else { return }
-        if !self.hiddenClaudeProfiles.contains(profile.name) {
-            self.hiddenClaudeProfiles.append(profile.name)
-            UserDefaults.standard.set(self.hiddenClaudeProfiles, forKey: Self.hiddenClaudeProfilesKey)
-        }
-        self.claudeDesktopProfileByEmail.removeValue(forKey: email)
-        self.claudeDesktopAccounts.removeAll { $0.email == email }
-        self.claudeDesktopRecommendedEmail = self.claudeDesktopAccounts.isEmpty
-            ? nil
-            : ClaudeRecommendationEngine.recommendedEmail(accounts: self.claudeDesktopAccounts, now: Date())
-    }
-
-    func restoreHiddenClaudeProfiles() async {
-        guard self.canRemoveClaudeDesktopAccount else { return }
-        self.hiddenClaudeProfiles = []
-        UserDefaults.standard.removeObject(forKey: Self.hiddenClaudeProfilesKey)
-        await self.refreshClaudeDesktopAccounts()
-    }
-
     func saveCurrent() async {
         await self.perform {
             let email = try self.authStore.saveCurrent()
             self.statusMessage = "Saved \(email)"
-            await self.refreshCodexAccounts()
+            await self.refreshCodexAccounts(fresh: true)
         }
     }
 
@@ -584,103 +376,11 @@ final class AppModel: ObservableObject {
                 try await CodexRestarter.restart(beforeLaunch: CodexRestarter.syncLocalProjects)
                 self.statusMessage = "Loaded \(email) and restarted ChatGPT"
             }
-            await self.refreshCodexAccounts()
+            self.busyEmail = nil
+            await self.refreshCodexAccounts(fresh: true)
         } catch {
             self.errorMessage = error.localizedDescription
         }
-    }
-
-    func next() async {
-        guard !self.accounts.isEmpty else {
-            self.errorMessage = AuthStoreError.noSavedAccounts.localizedDescription
-            return
-        }
-        let target: AccountSnapshot
-        if let activeIndex = self.accounts.firstIndex(where: \ .isActive) {
-            target = self.accounts[(activeIndex + 1) % self.accounts.count]
-        } else {
-            target = self.accounts[0]
-        }
-        await self.switchTo(email: target.email)
-    }
-
-    func maxing() async {
-        guard let email = self.recommendedEmail else {
-            self.errorMessage = "No account has usable usage and reset data."
-            return
-        }
-        await self.switchTo(email: email)
-    }
-
-    func saveCurrentClaude() async {
-        do {
-            guard let credentials = try self.claudeAuthStore.currentCredentials() else {
-                self.errorMessage = "Sign in to Claude Code first (no file-backed credential was found)."
-                return
-            }
-            guard let email = try await self.claudeAPI.fetchEmail(credentials: credentials), !email.isEmpty else {
-                self.errorMessage = "Claude did not return an account email."
-                return
-            }
-            try self.claudeAuthStore.saveCurrent(email: email)
-            self.statusMessage = "Saved Claude account \(email)"
-            await self.refreshClaudeAccounts()
-        } catch {
-            self.errorMessage = error.localizedDescription
-        }
-    }
-
-    func switchClaudeTo(email: String) async {
-        guard self.busyClaudeEmail == nil else { return }
-        self.busyClaudeEmail = email
-        defer { self.busyClaudeEmail = nil }
-
-        do {
-            if let current = try self.claudeAuthStore.currentLogin() {
-                guard let activeEmail = try await self.claudeAPI.fetchEmail(credentials: current.credentials),
-                      !activeEmail.isEmpty
-                else {
-                    self.errorMessage = "Could not identify the current Claude Code account, so it was not replaced."
-                    return
-                }
-                if activeEmail == email {
-                    self.statusMessage = "\(email) is already active"
-                    return
-                }
-                // Keep the outgoing login (with its latest refresh token) before replacing it.
-                try self.claudeAuthStore.save(current.data, email: activeEmail)
-            }
-            guard let data = self.claudeAuthStore.savedData(email: email) ?? self.claudeLiveDataByEmail[email] else {
-                throw ClaudeAuthStoreError.accountNotFound(email)
-            }
-            try self.claudeAuthStore.activate(data)
-            self.statusMessage = "Loaded Claude Code account \(email). Restart running claude sessions to use it."
-            await self.refreshClaudeAccounts()
-        } catch {
-            self.errorMessage = error.localizedDescription
-        }
-    }
-
-    func nextClaude() async {
-        guard !self.claudeAccounts.isEmpty else {
-            self.errorMessage = ClaudeAuthStoreError.noSavedAccounts.localizedDescription
-            return
-        }
-        let target: ClaudeAccountSnapshot
-        if let activeIndex = self.claudeAccounts.firstIndex(where: \ .isActive) {
-            target = self.claudeAccounts[(activeIndex + 1) % self.claudeAccounts.count]
-        } else {
-            target = self.claudeAccounts[0]
-        }
-        await self.switchClaudeTo(email: target.email)
-    }
-
-    func maxingClaude() async {
-        guard let email = self.claudeRecommendedEmail else {
-            self.errorMessage = "No Claude account has usable session quota data."
-            return
-        }
-        await self.switchClaudeTo(email: email)
     }
 
     func changeCodexProjects(email: String, backup: URL? = nil) async {
@@ -709,7 +409,8 @@ final class AppModel: ObservableObject {
             let email = try self.authStore.logout()
             try await CodexRestarter.restart()
             self.statusMessage = "Logged out \(email)"
-            await self.refreshCodexAccounts()
+            self.busyEmail = nil
+            await self.refreshCodexAccounts(fresh: true)
         }
     }
 
@@ -752,7 +453,7 @@ final class AppModel: ObservableObject {
                 }
             }
 
-            await self.refreshCodexAccounts()
+            await self.refreshCodexAccounts(fresh: true)
             var lines = ["Refreshed \(refreshedEmails.count) of \(expired.count) expired account(s)."]
             if !failures.isEmpty {
                 lines.append("")
@@ -768,11 +469,605 @@ final class AppModel: ObservableObject {
         NSWorkspace.shared.open(self.authStore.savedDirectory)
     }
 
+    // MARK: - Claude Code
+
+    /// With `fresh`, a refresh already running is followed by another, so a change just made shows up.
+    func refreshClaudeAccounts(fresh: Bool = false) async {
+        await self.claudeRefresh.run(fresh: fresh) { await self.performClaudeRefresh() }
+    }
+
+    private func performClaudeRefresh() async {
+        self.isRefreshingClaude = true
+        defer {
+            self.isRefreshingClaude = false
+            self.refreshingClaudeEmail = nil
+        }
+        let store = self.claudeAuthStore
+        var stored: [StoredClaudeAccount] = []
+        do {
+            stored = try await Task.detached { try store.listAccounts() }.value
+        } catch {
+            self.errorMessage = error.localizedDescription
+        }
+        let (live, liveErrors) = await self.readLiveClaudeLogins()
+
+        struct Entry {
+            let email: String
+            var isActive: Bool
+            var credentials: ClaudeOAuthCredentials
+            var detail: String
+            var isSaved: Bool
+            var isLive: Bool
+            var error: String?
+        }
+        var entries: [Entry] = []
+        var liveData: [String: Data] = [:]
+
+        for (index, login) in live.enumerated() {
+            let email = await self.claudeEmail(for: login.credentials, saved: stored)
+                ?? "Claude Code login \(index + 1)"
+            guard !entries.contains(where: { $0.email == email }) else { continue }
+            liveData[email] = login.data
+            // Keep the saved copy on the newest token of this login, so it still works after a switch made
+            // outside this app (such as `claude /login`).
+            if let savedIndex = stored.firstIndex(where: { $0.email == email }) {
+                let saved = stored[savedIndex]
+                let liveExpiry = login.credentials.expiresAt ?? .distantPast
+                if saved.data != login.data, liveExpiry >= (saved.credentials.expiresAt ?? .distantPast),
+                   (try? store.save(login.data, email: email)) != nil
+                {
+                    stored[savedIndex] = StoredClaudeAccount(email: email, credentials: login.credentials, data: login.data)
+                }
+            }
+            entries.append(Entry(
+                email: email,
+                isActive: login.isDefault,
+                credentials: login.credentials,
+                detail: login.label,
+                isSaved: false,
+                isLive: true,
+                error: liveErrors[index]))
+        }
+
+        for account in stored {
+            if let index = entries.firstIndex(where: { $0.email == account.email }) {
+                entries[index].isSaved = true
+                entries[index].detail += " · saved"
+                continue
+            }
+            // Not signed in anywhere, so this app holds the only copy and renews it before it runs out.
+            var credentials = account.credentials
+            var renewalError: String?
+            if credentials.accessTokenExpires(within: Self.claudeRenewalMargin) {
+                do {
+                    credentials = try ClaudeAuthStore.decode(await self.renewSavedClaudeLogin(account))
+                } catch ClaudeTokenRefreshError.invalidGrant {
+                    renewalError = ClaudeTokenRefreshError.invalidGrant.localizedDescription
+                } catch {
+                    // Usage can still be read while the old token lasts.
+                    if credentials.accessTokenExpires(within: 0) { renewalError = error.localizedDescription }
+                }
+            }
+            entries.append(Entry(
+                email: account.email,
+                isActive: false,
+                credentials: credentials,
+                detail: "Saved",
+                isSaved: true,
+                isLive: false,
+                error: renewalError))
+        }
+
+        let now = Date()
+        for index in entries.indices {
+            if let note = Self.claudeSignInExpiryNote(entries[index].credentials, now: now) {
+                entries[index].detail += " · \(note)"
+            }
+        }
+
+        self.claudeLiveDataByEmail = liveData
+        let previousByEmail = Dictionary(
+            self.claudeAccounts.map { ($0.email, $0) },
+            uniquingKeysWith: { first, _ in first })
+        var values = entries.map { entry in
+            ClaudeAccountSnapshot(
+                email: entry.email,
+                isActive: entry.isActive,
+                usage: previousByEmail[entry.email]?.usage,
+                usageError: entry.error,
+                detail: entry.detail,
+                isSaved: entry.isSaved)
+        }
+        self.claudeAccounts = values
+        for index in Self.activeFirst(entries.indices, isActive: { entries[$0].isActive }) where entries[index].error == nil {
+            self.refreshingClaudeEmail = entries[index].email
+            do {
+                values[index].usage = try await self.claudeAPI.fetchUsage(credentials: entries[index].credentials)
+                values[index].usageError = nil
+            } catch ClaudeAPIError.unauthorized where entries[index].isLive {
+                values[index].usageError = "Sign-in token was rejected. Run `claude` once to renew it."
+            } catch {
+                values[index].usageError = error.localizedDescription
+            }
+            self.claudeAccounts = values
+        }
+        self.claudeRecommendedEmail = ClaudeRecommendationEngine.recommendedEmail(accounts: values, now: Date())
+    }
+
+    /// Reads the signed-in logins and renews any whose token ran out, but only while no `claude` runs: a running
+    /// `claude` renews its own login, and this app must not spend the same refresh token. Returns the logins and,
+    /// by index, why one could not be renewed.
+    private func readLiveClaudeLogins() async -> ([LiveClaudeLogin], [Int: String]) {
+        let store = self.claudeAuthStore
+        return await self.claudeLoginLock.withLock {
+            var live = await Task.detached { store.liveLogins() }.value
+            var errors: [Int: String] = [:]
+            let expired = live.indices.filter { live[$0].credentials.accessTokenExpires(within: 60) }
+            guard !expired.isEmpty else { return (live, errors) }
+            let running = await Task.detached { ClaudeCodeProcesses.runningPIDs() }.value
+            for index in expired {
+                switch running?.isEmpty {
+                case true?:
+                    do {
+                        live[index] = try await self.renewLiveClaudeLogin(live[index])
+                    } catch {
+                        errors[index] = error.localizedDescription
+                    }
+                case false?:
+                    errors[index] = "Sign-in token expired. A running `claude` renews it the next time it is used."
+                case nil:
+                    errors[index] = "Sign-in token expired. Run `claude` once to renew it."
+                }
+            }
+            return (live, errors)
+        }
+    }
+
+    /// Saved logins are renewed when their access token has less than this left.
+    private static let claudeRenewalMargin: TimeInterval = 60 * 60
+
+    /// The account email for a login: from the saved copy with the same account ID, an earlier lookup, or Claude.
+    private func claudeEmail(for credentials: ClaudeOAuthCredentials, saved: [StoredClaudeAccount]) async -> String? {
+        if let uuid = credentials.accountUUID {
+            if let match = saved.first(where: { $0.credentials.accountUUID == uuid }) { return match.email }
+            if let known = self.claudeEmailByAccountUUID[uuid] { return known }
+        }
+        guard let fetched = try? await self.claudeAPI.fetchEmail(credentials: credentials), !fetched.isEmpty else {
+            return nil
+        }
+        if let uuid = credentials.accountUUID { self.claudeEmailByAccountUUID[uuid] = fetched }
+        return fetched
+    }
+
+    private static func claudeSignInExpiryNote(_ credentials: ClaudeOAuthCredentials, now: Date) -> String? {
+        guard let expiry = credentials.refreshTokenExpiresAt else { return nil }
+        let days = expiry.timeIntervalSince(now) / 86400
+        if days <= 0 { return "sign-in expired" }
+        guard days < 5 else { return nil }
+        return days < 1 ? "sign-in ends within a day" : "sign-in ends in \(Int(days)) days"
+    }
+
+    var canRemoveClaudeAccount: Bool {
+        !self.isRefreshingClaude && self.busyClaudeEmail == nil
+    }
+
+    func removeClaudeAccount(email: String) {
+        guard self.canRemoveClaudeAccount,
+              let index = self.claudeAccounts.firstIndex(where: { $0.email == email }),
+              self.claudeAccounts[index].isSaved
+        else { return }
+        do {
+            try self.claudeAuthStore.removeSavedAccount(email: email)
+            if self.claudeLiveDataByEmail[email] != nil {
+                // Still signed in; only the saved copy is gone.
+                self.claudeAccounts[index].isSaved = false
+                self.claudeAccounts[index].detail = self.claudeAccounts[index].detail?
+                    .replacingOccurrences(of: " · saved", with: "")
+                return
+            }
+            self.claudeAccounts.removeAll { $0.email == email }
+            self.claudeRecommendedEmail = ClaudeRecommendationEngine.recommendedEmail(
+                accounts: self.claudeAccounts, now: Date())
+        } catch {
+            self.errorMessage = error.localizedDescription
+        }
+    }
+
+    func saveCurrentClaude() async {
+        let store = self.claudeAuthStore
+        do {
+            guard let current = try await Task.detached(operation: { try store.currentLogin() }).value else {
+                self.errorMessage = "Sign in to Claude Code first (no Claude Code login was found)."
+                return
+            }
+            let saved = try await Task.detached { try store.listAccounts() }.value
+            guard let email = await self.claudeEmail(for: current.credentials, saved: saved) else {
+                self.errorMessage = "Claude did not return an account email."
+                return
+            }
+            try store.save(current.data, email: email)
+            self.statusMessage = "Saved Claude account \(email)"
+            await self.refreshClaudeAccounts(fresh: true)
+        } catch {
+            self.errorMessage = error.localizedDescription
+        }
+    }
+
+    func switchClaudeTo(email: String) async {
+        guard self.busyClaudeEmail == nil else { return }
+        self.busyClaudeEmail = email
+        defer { self.busyClaudeEmail = nil }
+        do {
+            guard let message = try await self.claudeLoginLock.withLock({ try await self.replaceClaudeLogin(with: email) })
+            else { return }
+            self.statusMessage = message
+            self.busyClaudeEmail = nil
+            await self.refreshClaudeAccounts(fresh: true)
+        } catch {
+            self.errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Makes `email` the signed-in Claude Code login. Runs under `claudeLoginLock`, so nothing renews or replaces
+    /// the signed-in login meanwhile. Returns the status to show, or `nil` when nothing changed.
+    private func replaceClaudeLogin(with email: String) async throws -> String? {
+        let store = self.claudeAuthStore
+        let saved = try await Task.detached { try store.listAccounts() }.value
+        let current = try await Task.detached { try store.currentLogin() }.value
+        var outgoingEmail: String?
+        if let current {
+            guard let activeEmail = await self.claudeEmail(for: current.credentials, saved: saved) else {
+                throw ClaudeSwitchError.unknownCurrentAccount
+            }
+            if activeEmail == email {
+                self.statusMessage = "\(email) is already active"
+                return nil
+            }
+            outgoingEmail = activeEmail
+        }
+
+        // A login signed in through another CLAUDE_CONFIG_DIR is renewed by the `claude` using it; a second copy
+        // in the default place would spend the same refresh token and sign one of them out.
+        if self.claudeLiveDataByEmail[email] != nil {
+            throw ClaudeSwitchError.signedInElsewhere(email)
+        }
+        guard let account = saved.first(where: { $0.email == email }) else {
+            throw ClaudeAuthStoreError.accountNotFound(email)
+        }
+        // Renew a saved copy that is about to expire before handing it over, so `claude` starts with a working
+        // token, and so a sign-in that can no longer be renewed is caught before the current login is replaced.
+        // This also waits for a renewal of the same token already running.
+        var data = account.data
+        if account.credentials.accessTokenExpires(within: Self.claudeRenewalMargin) {
+            do {
+                data = try await self.renewSavedClaudeLogin(account)
+            } catch ClaudeTokenRefreshError.invalidGrant {
+                throw ClaudeTokenRefreshError.invalidGrant
+            } catch ClaudeTokenRefreshError.noRefreshToken {
+                throw ClaudeTokenRefreshError.noRefreshToken
+            } catch {
+                // A passing failure: `claude` renews the token itself when it starts.
+            }
+        }
+
+        if let current, let outgoingEmail {
+            // Keep the outgoing login (with its latest refresh token) before replacing it.
+            try store.save(current.data, email: outgoingEmail)
+        }
+        let activated = data
+        try await Task.detached { try store.activate(activated, replacing: current) }.value
+        if let outgoingEmail { await self.holdClaudeLogin(email: outgoingEmail) }
+        let running = await Task.detached { ClaudeCodeProcesses.runningPIDs()?.count }.value ?? 0
+        return running > 0
+            ? "Loaded Claude Code account \(email). \(running) running claude session(s) still use the previous "
+                + "account; restart them."
+            : "Loaded Claude Code account \(email)."
+    }
+
+    func nextClaude() async {
+        guard let email = Self.emailAfterActive(in: self.claudeAccounts) else {
+            self.errorMessage = ClaudeAuthStoreError.noSavedAccounts.localizedDescription
+            return
+        }
+        await self.switchClaudeTo(email: email)
+    }
+
+    func maxingClaude() async {
+        guard let email = self.claudeRecommendedEmail else {
+            self.errorMessage = "No Claude account has usable session quota data."
+            return
+        }
+        await self.switchClaudeTo(email: email)
+    }
+
+    // MARK: Claude Code token renewal
+
+    /// Renews a saved login that no `claude` uses and writes the result back to the saved copy.
+    private func renewSavedClaudeLogin(_ account: StoredClaudeAccount) async throws -> Data {
+        if await self.claudeLoginIsHeld(email: account.email) { throw ClaudeTokenRefreshError.heldByRunningClaude }
+        do {
+            let data = try await self.renewClaudeLogin(account.data)
+            try self.claudeAuthStore.save(data, email: account.email)
+            return data
+        } catch ClaudeTokenRefreshError.invalidGrant {
+            // Something else may have renewed the saved copy meanwhile; its newer token is still good.
+            if let current = self.claudeAuthStore.savedData(email: account.email),
+               let credentials = try? ClaudeAuthStore.decode(current),
+               credentials.refreshToken != account.credentials.refreshToken,
+               !credentials.accessTokenExpires(within: 0)
+            {
+                return current
+            }
+            throw ClaudeTokenRefreshError.invalidGrant
+        }
+    }
+
+    /// Renews a signed-in login and writes it back where Claude Code keeps it. Only safe while no `claude` runs,
+    /// and only under `claudeLoginLock`.
+    private func renewLiveClaudeLogin(_ login: LiveClaudeLogin) async throws -> LiveClaudeLogin {
+        let data = try await self.renewClaudeLogin(login.data)
+        let store = self.claudeAuthStore
+        try await Task.detached { try store.writeLive(data, to: login.source) }.value
+        return LiveClaudeLogin(
+            source: login.source,
+            credentials: try ClaudeAuthStore.decode(data),
+            data: data,
+            isDefault: login.isDefault)
+    }
+
+    /// Spends the refresh token in `data` at most once and returns the renewed JSON. Calls for the same token get
+    /// the same result, a rejected token is never retried, and other failures wait a few minutes before a retry.
+    private func renewClaudeLogin(_ data: Data) async throws -> Data {
+        let credentials = try ClaudeAuthStore.decode(data)
+        guard let key = ClaudeCredentialsJSON.fingerprint(credentials.refreshToken) else {
+            throw ClaudeTokenRefreshError.noRefreshToken
+        }
+        if self.claudeDeadRefreshTokens.contains(key) { throw ClaudeTokenRefreshError.invalidGrant }
+        if let renewal = self.claudeRenewals[key] { return try await renewal.value }
+        if let failure = self.claudeRenewalFailures[key], Date().timeIntervalSince(failure.at) < 5 * 60 {
+            throw failure.error
+        }
+
+        let refresher = self.claudeTokenRefresher
+        let renewal = Task { () throws -> Data in
+            let token = try await refresher.refresh(refreshToken: credentials.refreshToken)
+            return try ClaudeCredentialsJSON.applying(token, to: data)
+        }
+        self.claudeRenewals[key] = renewal
+        do {
+            let renewed = try await renewal.value
+            self.claudeRenewalFailures[key] = nil
+            return renewed
+        } catch {
+            self.claudeRenewals[key] = nil
+            if case ClaudeTokenRefreshError.invalidGrant = error {
+                self.claudeDeadRefreshTokens.insert(key)
+            } else {
+                self.claudeRenewalFailures[key] = (Date(), error)
+            }
+            throw error
+        }
+    }
+
+    private static let heldClaudeLoginsKey = "claudeLoginsHeldByOlderSessions"
+
+    /// After a switch away from a login, `claude` sessions that were already running may still hold it in memory
+    /// and renew it, which would spend the same refresh token as this app. Their process IDs are kept per email
+    /// until they exit.
+    private func holdClaudeLogin(email: String) async {
+        guard let running = await Task.detached(operation: { ClaudeCodeProcesses.runningPIDs() }).value,
+              !running.isEmpty
+        else { return }
+        var held = UserDefaults.standard.dictionary(forKey: Self.heldClaudeLoginsKey) as? [String: [Int]] ?? [:]
+        held[email] = running.map(Int.init)
+        UserDefaults.standard.set(held, forKey: Self.heldClaudeLoginsKey)
+    }
+
+    private func claudeLoginIsHeld(email: String) async -> Bool {
+        var held = UserDefaults.standard.dictionary(forKey: Self.heldClaudeLoginsKey) as? [String: [Int]] ?? [:]
+        guard let pids = held[email] else { return false }
+        // Unknown means unsafe.
+        guard let running = await Task.detached(operation: { ClaudeCodeProcesses.runningPIDs() }).value else {
+            return true
+        }
+        let stillRunning = pids.filter { running.contains(Int32($0)) }
+        held[email] = stillRunning.isEmpty ? nil : stillRunning
+        UserDefaults.standard.set(held, forKey: Self.heldClaudeLoginsKey)
+        return !stillRunning.isEmpty
+    }
+
+    // MARK: - Claude desktop
+
+    /// Every Claude desktop profile (the normal Claude folder plus the ones created here) is read for its
+    /// signed-in account and quota. This is independent of Claude Code.
+    func refreshClaudeDesktopAccounts(fresh: Bool = false) async {
+        await self.claudeDesktopRefresh.run(fresh: fresh) { await self.performClaudeDesktopRefresh() }
+    }
+
+    private func performClaudeDesktopRefresh() async {
+        self.isRefreshingClaudeDesktop = true
+        defer {
+            self.isRefreshingClaudeDesktop = false
+            self.refreshingClaudeDesktopEmail = nil
+        }
+        self.claudeDesktopError = nil
+        let profiles = self.claudeDesktopProfiles.listProfiles().filter {
+            !self.hiddenClaudeProfiles.contains($0.name)
+        }
+        guard !profiles.isEmpty else {
+            self.claudeDesktopAccounts = []
+            self.claudeDesktopRecommendedEmail = nil
+            self.claudeDesktopProfileByEmail = [:]
+            return
+        }
+
+        let launcher = self.claudeDesktopLauncher
+        let instances = await Task.detached { launcher.runningInstances() }.value
+        let previousByEmail = Dictionary(
+            self.claudeDesktopAccounts.map { ($0.email, $0) },
+            uniquingKeysWith: { first, _ in first })
+        var values: [ClaudeAccountSnapshot] = []
+        var profileByEmail: [String: ClaudeDesktopProfile] = [:]
+        var desktopErrors: [String] = []
+
+        for profile in profiles {
+            let reader = ClaudeDesktopSessionReader(dataDirectory: profile.dataDirectory)
+            let sessionKeys: [String]
+            do {
+                sessionKeys = try await Task.detached { try reader.readSessionKeys() }.value
+            } catch ClaudeDesktopSessionError.cookieStoreMissing, ClaudeDesktopSessionError.noSessionKey {
+                continue // Not signed in yet (for example, a profile whose sign-in is still in progress).
+            } catch {
+                desktopErrors.append("\(profile.name): \(error.localizedDescription)")
+                continue
+            }
+
+            let knownEmail = self.claudeDesktopProfileByEmail.first { $0.value.name == profile.name }?.key
+            self.refreshingClaudeDesktopEmail = knownEmail
+            // Newest sign-in first; an older account's cookie can linger in the same profile.
+            var sessionKey = sessionKeys[0]
+            var fetchedEmail: String?
+            for candidate in sessionKeys {
+                if let email = try? await self.claudeWebAPI.fetchEmail(sessionKey: candidate) {
+                    sessionKey = candidate
+                    fetchedEmail = email
+                    break
+                }
+            }
+            let email = fetchedEmail ?? knownEmail ?? "Claude (\(profile.name))"
+            guard profileByEmail[email] == nil else { continue } // Two profiles signed in to one account.
+
+            var snapshot = ClaudeAccountSnapshot(
+                email: email,
+                isActive: ClaudeDesktopLauncher.instance(for: profile, in: instances) != nil,
+                usage: previousByEmail[email]?.usage,
+                usageError: nil,
+                detail: "Profile: \(profile.name)")
+            profileByEmail[email] = profile
+            self.refreshingClaudeDesktopEmail = email
+
+            do {
+                snapshot.usage = try await self.claudeWebAPI.fetchUsage(sessionKey: sessionKey)
+            } catch {
+                snapshot.usageError = error.localizedDescription
+            }
+            values.append(snapshot)
+        }
+
+        // Keep existing cards visible until every desktop profile has been checked.
+        self.claudeDesktopProfileByEmail = profileByEmail
+        self.claudeDesktopAccounts = values
+        self.claudeDesktopRecommendedEmail = ClaudeRecommendationEngine.recommendedEmail(accounts: values, now: Date())
+        self.claudeDesktopError = desktopErrors.isEmpty ? nil : desktopErrors.joined(separator: "\n")
+    }
+
+    /// Creates a new empty Claude profile and opens it so the next account can be signed in.
+    func addClaudeProfile() async {
+        guard self.busyClaudeDesktopEmail == nil else { return }
+        do {
+            let profile = try self.claudeDesktopProfiles.createProfile(named: self.claudeDesktopProfiles.nextProfileName())
+            try await self.claudeDesktopLauncher.open(profile)
+            self.statusMessage = "Opened a new Claude window. Sign in with the emailed code, then reopen this menu."
+        } catch {
+            self.errorMessage = error.localizedDescription
+        }
+    }
+
+    func switchClaudeDesktopTo(email: String) async {
+        guard self.busyClaudeDesktopEmail == nil else { return }
+        guard let profile = self.claudeDesktopProfileByEmail[email] else {
+            self.errorMessage = "No Claude profile was found for \(email)."
+            return
+        }
+        self.busyClaudeDesktopEmail = email
+        defer { self.busyClaudeDesktopEmail = nil }
+        do {
+            try await self.claudeDesktopLauncher.open(profile)
+            self.statusMessage = "Opened Claude as \(email)"
+            try? await Task.sleep(for: .seconds(2))
+            await self.refreshClaudeDesktopAccounts(fresh: true)
+        } catch {
+            self.errorMessage = error.localizedDescription
+        }
+    }
+
+    func nextClaudeDesktop() async {
+        guard let email = Self.emailAfterActive(in: self.claudeDesktopAccounts) else {
+            self.errorMessage = "No Claude desktop accounts were found."
+            return
+        }
+        await self.switchClaudeDesktopTo(email: email)
+    }
+
+    func maxingClaudeDesktop() async {
+        guard let email = self.claudeDesktopRecommendedEmail else {
+            self.errorMessage = "No Claude desktop account has usable session quota data."
+            return
+        }
+        await self.switchClaudeDesktopTo(email: email)
+    }
+
+    var canRemoveClaudeDesktopAccount: Bool {
+        !self.isRefreshingClaudeDesktop && self.busyClaudeDesktopEmail == nil
+    }
+
+    /// Hides the desktop profile from the list. The profile folder and its sign-in stay on disk.
+    func removeClaudeDesktopAccount(email: String) {
+        guard self.canRemoveClaudeDesktopAccount,
+              self.claudeDesktopAccounts.contains(where: { $0.email == email }),
+              let profile = self.claudeDesktopProfileByEmail[email]
+        else { return }
+        if !self.hiddenClaudeProfiles.contains(profile.name) {
+            self.hiddenClaudeProfiles.append(profile.name)
+            UserDefaults.standard.set(self.hiddenClaudeProfiles, forKey: Self.hiddenClaudeProfilesKey)
+        }
+        self.claudeDesktopProfileByEmail.removeValue(forKey: email)
+        self.claudeDesktopAccounts.removeAll { $0.email == email }
+        self.claudeDesktopRecommendedEmail = ClaudeRecommendationEngine.recommendedEmail(
+            accounts: self.claudeDesktopAccounts, now: Date())
+    }
+
+    func restoreHiddenClaudeProfiles() async {
+        guard self.canRemoveClaudeDesktopAccount else { return }
+        self.hiddenClaudeProfiles = []
+        UserDefaults.standard.removeObject(forKey: Self.hiddenClaudeProfilesKey)
+        await self.refreshClaudeDesktopAccounts(fresh: true)
+    }
+
+    // MARK: - Helpers
+
+    /// The account after the active one, wrapping around; the first one when none is active.
+    private static func emailAfterActive(in accounts: [ClaudeAccountSnapshot]) -> String? {
+        guard !accounts.isEmpty else { return nil }
+        let next = accounts.firstIndex(where: \.isActive).map { ($0 + 1) % accounts.count } ?? 0
+        return accounts[next].email
+    }
+
+    /// `indices` with the active ones first, otherwise in order.
+    private static func activeFirst(_ indices: Range<Int>, isActive: (Int) -> Bool) -> [Int] {
+        indices.filter(isActive) + indices.filter { !isActive($0) }
+    }
+
     private func perform(_ action: () async throws -> Void) async {
         do {
             try await action()
         } catch {
             self.errorMessage = error.localizedDescription
+        }
+    }
+}
+
+enum ClaudeSwitchError: LocalizedError {
+    case unknownCurrentAccount
+    case signedInElsewhere(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unknownCurrentAccount:
+            "Could not identify the current Claude Code account, so it was not replaced."
+        case let .signedInElsewhere(email):
+            "\(email) is signed in through a custom CLAUDE_CONFIG_DIR. Use that configuration, or sign it out "
+                + "there and save it here first; two copies of one login sign each other out."
         }
     }
 }
