@@ -187,6 +187,46 @@ final class GeminiAuthTests: XCTestCase {
         XCTAssertEqual(model.geminiAccounts.last?.usageError, "Open this account to check usage.")
     }
 
+    func testClosedAppFallsBackToGoogleWithTheAppsLoginBeforeTheSlowCLI() async throws {
+        let fake = FakeGeminiKeychain()
+        let store = self.store(fake)
+        fake.setNative(try self.profile("first@example.com"))
+        let processLists = ProcessListCount()
+        let api = GeminiAPI(command: { _, _, _ in processLists.increment(); return Data() },
+                            environment: ["ANTIGRAVITY_CLI_PATH": ""])
+        let remote = GeminiRemoteUsage(load: { request in
+            let body = switch request.url!.absoluteString {
+            case let url where url.contains("oauth2"): #"{"access_token":"renewed","expires_in":3600}"#
+            case let url where url.hasSuffix(":loadCodeAssist"): #"{"cloudaicompanionProject":"p"}"#
+            default: #"{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"g","remainingFraction":0.3,"window":"5h"}]}]}"#
+            }
+            return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }, findSecrets: { ["secret"] })
+        let model = AppModel(geminiAPI: api, geminiAuthStore: store, geminiRemoteUsage: remote)
+        await model.refreshGeminiAccounts()
+        let account = try XCTUnwrap(model.geminiAccounts.first)
+        XCTAssertEqual(account.email, "first@example.com")
+        XCTAssertEqual(account.source, GeminiRemoteUsage.source)
+        XCTAssertTrue(account.isActive)
+        XCTAssertEqual(account.windows.first?.remainingPercent, 30)
+        XCTAssertNil(model.geminiError)
+        XCTAssertEqual(processLists.value, 1, "The CLI check must not run once Google answered")
+    }
+
+    func testFailedFallbackReportsWhyRatherThanAskingToOpenTheApp() async throws {
+        let fake = FakeGeminiKeychain()
+        let store = self.store(fake)
+        fake.setNative(try self.profile("first@example.com"))
+        let api = GeminiAPI(command: { _, _, _ in Data() }, environment: ["ANTIGRAVITY_CLI_PATH": ""])
+        let remote = GeminiRemoteUsage(load: { request in
+            (Data(#"{"error":"invalid_grant"}"#.utf8),
+             HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!)
+        }, findSecrets: { ["secret"] })
+        let model = AppModel(geminiAPI: api, geminiAuthStore: store, geminiRemoteUsage: remote)
+        await model.refreshGeminiAccounts()
+        XCTAssertEqual(model.geminiError, GeminiRemoteUsageError.signInAgain.errorDescription)
+    }
+
     func testOtherRunningSurfacesBlockChangingSharedCredentials() async {
         let uid = getuid()
         let api = GeminiAPI(command: { _, _, _ in Data("\(uid) 42 /usr/local/bin/agy".utf8) })
@@ -289,4 +329,11 @@ private final class FakeGeminiKeychain: @unchecked Sendable {
             }
         }
     }
+}
+
+private final class ProcessListCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { self.lock.withLock { self.count } }
+    func increment() { self.lock.withLock { self.count += 1 } }
 }

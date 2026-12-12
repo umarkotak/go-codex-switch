@@ -43,6 +43,7 @@ final class AppModel: ObservableObject {
     private let codexResetsAPI: CodexResetsAPI
     private let geminiAPI: GeminiAPI
     private let geminiAuthStore: GeminiAuthStore
+    private let geminiRemoteUsage: GeminiRemoteUsage
     private var geminiLoginTask: Task<Void, Never>?
 
     private let codexRefresh = SerialRefresh()
@@ -80,6 +81,7 @@ final class AppModel: ObservableObject {
         codexResetsAPI: CodexResetsAPI = CodexResetsAPI(),
         geminiAPI: GeminiAPI = GeminiAPI(),
         geminiAuthStore: GeminiAuthStore = GeminiAuthStore(),
+        geminiRemoteUsage: GeminiRemoteUsage = GeminiRemoteUsage(),
         claudeTokenRefresher: ClaudeTokenRefresher = ClaudeTokenRefresher())
     {
         self.authStore = authStore
@@ -93,6 +95,7 @@ final class AppModel: ObservableObject {
         self.codexResetsAPI = codexResetsAPI
         self.geminiAPI = geminiAPI
         self.geminiAuthStore = geminiAuthStore
+        self.geminiRemoteUsage = geminiRemoteUsage
     }
 
     var activeEmail: String? { self.accounts.first(where: \.isActive)?.email }
@@ -144,18 +147,19 @@ final class AppModel: ObservableObject {
         } catch {
             errorMessage = "Could not read saved Gemini accounts from Keychain."
         }
-        var live: [GeminiAccountSnapshot] = []
+        let live: [GeminiAccountSnapshot]
         do {
-            live = try await self.geminiAPI.fetch(source: .auto)
+            live = try await self.fetchGeminiUsage()
         } catch is CancellationError { return
         } catch {
-            errorMessage = errorMessage ?? (error as? GeminiUsageError)?.localizedDescription
+            live = []
+            errorMessage = errorMessage ?? (error as? LocalizedError)?.errorDescription
                 ?? "Could not check Gemini usage. Open Antigravity or sign in with `agy`, then refresh."
         }
         let savedEmails = Set(profiles.map(\.email))
         var values = live.map { account in
             var value = account
-            value.isActive = value.source == "Antigravity" && value.email != nil
+            value.isActive = ["Antigravity", GeminiRemoteUsage.source].contains(value.source) && value.email != nil
             value.isSaved = value.email.map { savedEmails.contains($0.lowercased()) } ?? false
             return value
         }
@@ -169,6 +173,31 @@ final class AppModel: ObservableObject {
         }
         self.geminiAccounts = values.filter(\.isActive) + values.filter { !$0.isActive }
         self.geminiError = errorMessage
+    }
+
+    /// Usage from Antigravity's local server. With the app closed that server is gone, so the app's login is used
+    /// to ask Google directly; the `agy` CLI, which is slow and may want a browser sign-in, comes last.
+    private func fetchGeminiUsage() async throws -> [GeminiAccountSnapshot] {
+        var live: [GeminiAccountSnapshot] = []
+        var firstError: Error?
+        do { live = try await self.geminiAPI.fetch(source: .antigravity) }
+        catch is CancellationError { throw CancellationError() }
+        catch { firstError = error }
+        guard !live.contains(where: { $0.source == "Antigravity" && $0.email != nil }) else { return live }
+
+        let store = self.geminiAuthStore
+        if let login = try? await Task.detached(operation: { try store.current() }).value {
+            do {
+                let remote = try await self.geminiRemoteUsage.usage(for: login)
+                return [remote] + live.filter { $0.email?.lowercased() != remote.email }
+            } catch is CancellationError { throw CancellationError() }
+            catch { firstError = error }
+        }
+        guard live.isEmpty else { return live }
+
+        do { return try await self.geminiAPI.fetch(source: .cli) }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw firstError ?? error }
     }
 
     var canModifyGeminiAccounts: Bool {

@@ -26,3 +26,16 @@ enum OAuthErrorBody {
         return code?.lowercased()
     }
 }
+
+enum FormBody {
+    /// An `application/x-www-form-urlencoded` body. Values are fully escaped, so `+`, `/` and `=` in tokens survive.
+    static func encode(_ pairs: [(String, String)]) -> Data {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let body = pairs.map { key, value in
+            let encoded = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+            return "\(key)=\(encoded)"
+        }.joined(separator: "&")
+        return Data(body.utf8)
+    }
+}

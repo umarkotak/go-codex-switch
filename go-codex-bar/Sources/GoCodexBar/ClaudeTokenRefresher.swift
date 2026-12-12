@@ -60,7 +60,7 @@ struct ClaudeTokenRefresher: Sendable {
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.httpBody = Self.formBody([
+        request.httpBody = FormBody.encode([
             ("grant_type", "refresh_token"),
             ("refresh_token", refreshToken),
             ("client_id", Self.clientID),
@@ -82,16 +82,6 @@ struct ClaudeTokenRefresher: Sendable {
 
     static func isInvalidGrant(statusCode: Int, body: Data) -> Bool {
         (statusCode == 400 || statusCode == 401) && OAuthErrorBody.code(from: body) == "invalid_grant"
-    }
-
-    private static func formBody(_ pairs: [(String, String)]) -> Data {
-        var allowed = CharacterSet.alphanumerics
-        allowed.insert(charactersIn: "-._~")
-        let body = pairs.map { key, value in
-            let encoded = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
-            return "\(key)=\(encoded)"
-        }.joined(separator: "&")
-        return Data(body.utf8)
     }
 }
 
