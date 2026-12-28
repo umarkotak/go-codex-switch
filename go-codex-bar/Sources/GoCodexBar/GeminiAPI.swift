@@ -237,15 +237,24 @@ struct GeminiAPI: Sendable {
         let home = files.homeDirectoryForCurrentUser.path
         let paths = (self.environment["PATH"] ?? "").split(separator: ":").map { "\($0)/agy" } +
             ["\(home)/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy",
+             "/Applications/Gemini.app/Contents/Helpers/agy", "\(home)/Applications/Gemini.app/Contents/Helpers/agy",
              "/Applications/Gemini.app/Contents/Resources/bin/agy", "\(home)/Applications/Gemini.app/Contents/Resources/bin/agy"]
         return paths.first(where: files.isExecutableFile(atPath:))
     }
 
     private func fetchCLI(path: String) async throws -> GeminiAccountSnapshot {
         var environment = self.environment
+        for key in [
+            "ANTIGRAVITY_OAUTH_CREDENTIALS_JSON",
+            "ANTIGRAVITY_OAUTH_CLIENT_ID",
+            "ANTIGRAVITY_OAUTH_CLIENT_SECRET",
+        ] {
+            environment.removeValue(forKey: key)
+        }
         environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-        let version = try await GeminiCommand.run(path, ["--version"], environment: environment)
-        guard Self.supportsPrint(String(decoding: version, as: UTF8.self)) else { throw GeminiUsageError.unsupportedCLI }
+        let versionData = try await GeminiCommand.run(path, ["--version"], environment: environment)
+        let versionString = String(decoding: versionData, as: UTF8.self)
+        guard Self.supportsPrint(versionString) else { throw GeminiUsageError.unsupportedCLI }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("go-codex-bar-gemini-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -257,15 +266,26 @@ struct GeminiAPI: Sendable {
         }
         environment["PATH"] = directory.path + ":" + (environment["PATH"] ?? "/usr/bin:/bin")
         environment["BROWSER"] = directory.appendingPathComponent("browser").path
+        // agy 1.5.22+ supports the documented noninteractive `agy usage --json` subcommand.
+        let arguments = Self.supportsUsageCommand(versionString)
+            ? ["usage", "--json"]
+            : ["-p", "/usage", "--output-format", "json"]
         let report = try await GeminiCommand.run(
-            path, ["-p", "/usage", "--output-format", "json"], timeout: 90, environment: environment, directory: directory)
+            path, arguments, timeout: 90, environment: environment, directory: directory)
         return try GeminiUsageParser.parse(report, source: "agy CLI", cliReport: true)
     }
 
+    static func supportsUsageCommand(_ version: String) -> Bool {
+        Self.version(version).map { !$0.lexicographicallyPrecedes([1, 5, 22]) } ?? false
+    }
+
     static func supportsPrint(_ version: String) -> Bool {
-        guard let range = version.range(of: #"\b\d+\.\d+\.\d+\b"#, options: .regularExpression) else { return false }
-        let parts = version[range].split(separator: ".").compactMap { Int($0) }
-        return parts.lexicographicallyPrecedes([1, 1, 11]) == false
+        Self.version(version).map { !$0.lexicographicallyPrecedes([1, 1, 11]) } ?? false
+    }
+
+    private static func version(_ value: String) -> [Int]? {
+        guard let range = value.range(of: #"\b\d+\.\d+\.\d+\b"#, options: .regularExpression) else { return nil }
+        return value[range].split(separator: ".").compactMap { Int($0) }
     }
 
     static func environmentToken(_ text: String) -> String? {

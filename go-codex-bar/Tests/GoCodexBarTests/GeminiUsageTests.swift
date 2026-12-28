@@ -76,12 +76,39 @@ final class GeminiUsageTests: XCTestCase {
         XCTAssertNil(result.email)
         XCTAssertEqual(result.title, "agy CLI")
         XCTAssertEqual(result.windows.first?.remainingPercent, 25)
+        // Direct `agy usage --json` payloads without a command wrapper are also supported.
+        let direct = try GeminiUsageParser.parse(Data(payload.utf8), source: "agy CLI", cliReport: true)
+        XCTAssertEqual(direct.windows.first?.remainingPercent, 25)
         for invalid in ["ERROR", "usage-prompt"] {
             let changed = String(decoding: data, as: UTF8.self)
                 .replacingOccurrences(of: invalid == "ERROR" ? "SUCCESS" : "usage", with: invalid)
             XCTAssertThrowsError(try GeminiUsageParser.parse(Data(changed.utf8), source: "agy CLI", cliReport: true))
         }
         XCTAssertThrowsError(try GeminiUsageParser.parse(Data(#"{"code":7,"groups":[]}"#.utf8), source: "Antigravity"))
+    }
+
+    func testIgnoresUnscheduledEpochResetsKeepsFractionalTimestampsAndDetectsWeeklyBlocks() throws {
+        let data = Data(#"""
+        {"groups":[
+          {"displayName":"Gemini Models","buckets":[
+            {"bucketId":"gemini-5h","remainingFraction":0.4,"disabled":true,"resetTime":"1970-01-01T00:00:00Z","window":"5h"},
+            {"bucketId":"gemini-weekly","remainingFraction":0,"resetTime":"2027-01-15T08:00:00.123456789Z","window":"weekly"}]},
+          {"displayName":"Claude and GPT models",
+           "description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+           "buckets":[
+            {"bucketId":"3p-5h","remainingFraction":1,"resetTime":0,"window":"5h"}]}
+        ]}
+        """#.utf8)
+        let result = try GeminiUsageParser.parse(data, source: "agy CLI", cliReport: true)
+        XCTAssertEqual(result.windows.map(\.title), ["Gemini Session", "Gemini Weekly", "Claude Session"])
+        XCTAssertNil(result.windows[0].remainingPercent)
+        XCTAssertNil(result.windows[0].resetDate)
+        XCTAssertTrue(result.windows[0].isBlockedByWeeklyLimit)
+        XCTAssertEqual(result.windows[1].remainingPercent, 0)
+        let expectedReset = try XCTUnwrap(ISO8601DateFormatter.codexDate(from: "2027-01-15T08:00:00Z"))
+        let actualReset = try XCTUnwrap(result.windows[1].resetDate)
+        XCTAssertEqual(actualReset.timeIntervalSince1970, expectedReset.timeIntervalSince1970, accuracy: 0.5)
+        XCTAssertNil(result.windows[2].resetDate)
     }
 
     func testDetectionScopesProcessesToCurrentUserAndRecognizedExecutables() {
@@ -167,6 +194,37 @@ final class GeminiUsageTests: XCTestCase {
     func testCLIVersionGate() {
         for version in ["agy 1.1.11", "1.2.2", "agy 2.0.0"] { XCTAssertTrue(GeminiAPI.supportsPrint(version)) }
         for version in ["1.1.10", "1.0.99", "unknown", "0.99.99"] { XCTAssertFalse(GeminiAPI.supportsPrint(version)) }
+        for version in ["1.5.22", "1.6.4", "agy 2.0.0"] { XCTAssertTrue(GeminiAPI.supportsUsageCommand(version)) }
+        for version in ["1.5.21", "1.2.11", "unknown"] { XCTAssertFalse(GeminiAPI.supportsUsageCommand(version)) }
+    }
+
+    func testModernCLIUsesUsageJSONSubcommandAndStripsOAuthEnv() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("agy")
+        let script = #"""
+        #!/bin/sh
+        test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true || exit 2
+        test -z "$ANTIGRAVITY_OAUTH_CLIENT_SECRET" || exit 8
+        if test "$1" = --version; then
+          echo '1.6.4'
+          exit 0
+        fi
+        test "$1" = usage && test "$2" = --json || exit 3
+        echo '{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","remainingFraction":0.8,"window":"5h"},{"bucketId":"gemini-weekly","remainingFraction":0.6,"window":"weekly"}]}]}'
+        """#
+        try Data(script.utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let api = GeminiAPI(command: { _, _, _ in Data() }, environment: [
+            "ANTIGRAVITY_CLI_PATH": executable.path,
+            "ANTIGRAVITY_OAUTH_CLIENT_SECRET": "must-be-stripped",
+            "PATH": "/usr/bin:/bin",
+        ])
+        let accounts = try await api.fetch(source: .auto)
+        XCTAssertEqual(accounts.first?.title, "agy CLI")
+        XCTAssertEqual(accounts.first?.windows.map(\.title), ["Gemini Session", "Gemini Weekly"])
+        XCTAssertEqual(accounts.first?.windows.map(\.remainingPercent), [80, 60])
     }
 
     func testCommandTimeoutAndOutputLimit() async throws {

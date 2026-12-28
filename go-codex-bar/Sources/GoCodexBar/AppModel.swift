@@ -186,13 +186,13 @@ final class AppModel: ObservableObject {
         guard !live.contains(where: { $0.source == "Antigravity" && $0.email != nil }) else { return live }
 
         let store = self.geminiAuthStore
-        if let login = try? await Task.detached(operation: { try store.current() }).value {
-            do {
+        do {
+            if let login = try await Task.detached(operation: { try store.current() }).value {
                 let remote = try await self.geminiRemoteUsage.usage(for: login)
                 return [remote] + live.filter { $0.email?.lowercased() != remote.email }
-            } catch is CancellationError { throw CancellationError() }
-            catch { firstError = error }
-        }
+            }
+        } catch is CancellationError { throw CancellationError() }
+        catch { firstError = error }
         guard live.isEmpty else { return live }
 
         do { return try await self.geminiAPI.fetch(source: .cli) }

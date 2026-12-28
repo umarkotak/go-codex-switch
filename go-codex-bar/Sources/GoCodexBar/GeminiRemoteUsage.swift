@@ -65,10 +65,13 @@ actor GeminiRemoteUsage {
     static let consumerClientID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
     static let tokenURL = URL(string: "https://oauth2.googleapis.com/token")!
     private static let cloudCode = "https://cloudcode-pa.googleapis.com/v1internal"
-    private static let summaryURL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+    private static let summaryURLs = [
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+        "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+    ]
     private static let metadata = ["ideType": "ANTIGRAVITY", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"]
-    /// Cloud Code serves quota only to the Antigravity hub client family.
-    private static let userAgent = "antigravity/hub/2.9.1 darwin/\(GeminiRemoteUsage.architecture)"
+    static let minimumHubVersion = "2.38.0"
+    /// Cloud Code serves full Gemini + 3P quota summaries only to recent Antigravity Hub client versions.
     private static var architecture: String {
         #if arch(arm64)
         "arm64"
@@ -77,18 +80,41 @@ actor GeminiRemoteUsage {
         #endif
     }
 
+    static func userAgent(hubVersion: String?) -> String {
+        let version = Self.resolvedHubVersion(hubVersion)
+        return "antigravity/hub/\(version) darwin/\(Self.architecture)"
+    }
+
+    static func resolvedHubVersion(_ installedVersion: String?) -> String {
+        guard let installedVersion,
+              let parsed = Self.semver(installedVersion),
+              let minimum = Self.semver(Self.minimumHubVersion),
+              !parsed.lexicographicallyPrecedes(minimum)
+        else { return Self.minimumHubVersion }
+        return installedVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func semver(_ value: String) -> [Int]? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.range(of: #"^\d+\.\d+\.\d+$"#, options: .regularExpression) != nil else { return nil }
+        return trimmed.split(separator: ".").compactMap { Int($0) }
+    }
+
     private let load: Loader
     private let findSecrets: @Sendable () -> [String]
+    private let hubVersion: String
     private var secrets: [String]?
     private var workingSecret: String?
     /// Renewed access tokens by refresh-token fingerprint.
     private var renewed: [String: (token: String, expiry: Date)] = [:]
 
     init(load: @escaping Loader = { try await URLSession.withoutCookies.data(for: $0) },
-         findSecrets: @escaping @Sendable () -> [String] = { GeminiOAuthClient.installedSecrets() })
+         findSecrets: @escaping @Sendable () -> [String] = { GeminiOAuthClient.installedSecrets() },
+         hubVersion: String? = GeminiOAuthClient.installedHubVersion())
     {
         self.load = load
         self.findSecrets = findSecrets
+        self.hubVersion = Self.resolvedHubVersion(hubVersion)
     }
 
     func usage(for profile: GeminiCredentialProfile, now: Date = Date()) async throws -> GeminiAccountSnapshot {
@@ -113,14 +139,19 @@ actor GeminiRemoteUsage {
         }
         let body: [String: Any] = project.map { ["project": $0] } ?? [:]
         var windows: [GeminiUsageWindow] = []
-        if let summary = try? await self.postData(Self.summaryURL, body, access: access, timeout: 4),
-           let parsed = try? GeminiUsageParser.parse(summary, source: Self.source)
-        {
-            windows = parsed.windows
+        for url in Self.summaryURLs {
+            try Task.checkCancellation()
+            guard let summary = try? await self.postData(url, body, access: access, timeout: 8),
+                  let parsed = try? GeminiUsageParser.parse(summary, source: Self.source)
+            else { continue }
+            if parsed.windows.contains(where: { $0.title.hasPrefix("Gemini") }) {
+                windows = parsed.windows
+                break
+            }
+            if windows.isEmpty { windows = parsed.windows }
         }
         try Task.checkCancellation()
-        // The remote summary can cover only some model families (it leaves Gemini out); per-model quota fills in
-        // the rest.
+        // If the remote summary omits Gemini (e.g. older tier shape), per-model quota fills it in.
         if !windows.contains(where: { $0.title.hasPrefix("Gemini") }) {
             do {
                 let models = try await self.modelWindows(body: body, access: access)
@@ -139,42 +170,48 @@ actor GeminiRemoteUsage {
         if !force, let expiry = token.expiry, expiry > now.addingTimeInterval(60) { return token.accessToken }
         let key = Data(SHA256.hash(data: Data(token.refreshToken.utf8))).hexString
         if !force, let cached = self.renewed[key], cached.expiry > now.addingTimeInterval(60) { return cached.token }
-        if self.secrets == nil {
-            let find = self.findSecrets
-            self.secrets = await Task.detached { find() }.value
-        }
-        let candidates = (self.workingSecret.map { [$0] } ?? []) + (self.secrets ?? []).filter { $0 != self.workingSecret }
-        guard !candidates.isEmpty else { throw GeminiRemoteUsageError.noOAuthClient }
-        for secret in candidates {
-            var request = URLRequest(url: Self.tokenURL, timeoutInterval: 10)
-            request.httpMethod = "POST"
-            request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-            request.httpBody = FormBody.encode([
-                ("client_id", Self.consumerClientID), ("client_secret", secret),
-                ("refresh_token", token.refreshToken), ("grant_type", "refresh_token"),
-            ])
-            let (data, response) = try await self.load(request)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if status == 200 {
-                guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let access = root["access_token"] as? String, !access.isEmpty
-                else { throw GeminiRemoteUsageError.http(status) }
-                let lifetime = (root["expires_in"] as? NSNumber)?.doubleValue ?? 3600
-                self.workingSecret = secret
-                self.renewed[key] = (access, now.addingTimeInterval(lifetime))
-                return access
+        let hadCachedSecrets = self.secrets != nil
+        for attempt in 0..<2 {
+            if self.secrets == nil {
+                let find = self.findSecrets
+                self.secrets = await Task.detached { find() }.value
             }
-            switch OAuthErrorBody.code(from: data) {
-            // The app ships several clients; only the consumer client's secret is accepted.
-            case "invalid_client", "unauthorized_client": continue
-            case "invalid_grant": throw GeminiRemoteUsageError.signInAgain
-            default: throw GeminiRemoteUsageError.http(status)
+            let candidates = (self.workingSecret.map { [$0] } ?? [])
+                + (self.secrets ?? []).filter { $0 != self.workingSecret }
+            guard !candidates.isEmpty else { throw GeminiRemoteUsageError.noOAuthClient }
+            for secret in candidates {
+                var request = URLRequest(url: Self.tokenURL, timeoutInterval: 10)
+                request.httpMethod = "POST"
+                request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                request.httpBody = FormBody.encode([
+                    ("client_id", Self.consumerClientID), ("client_secret", secret),
+                    ("refresh_token", token.refreshToken), ("grant_type", "refresh_token"),
+                ])
+                let (data, response) = try await self.load(request)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if status == 200 {
+                    guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let access = root["access_token"] as? String, !access.isEmpty
+                    else { throw GeminiRemoteUsageError.http(status) }
+                    let lifetime = (root["expires_in"] as? NSNumber)?.doubleValue ?? 3600
+                    self.workingSecret = secret
+                    self.renewed[key] = (access, now.addingTimeInterval(lifetime))
+                    return access
+                }
+                switch OAuthErrorBody.code(from: data) {
+                // The app ships several clients; only the consumer client's secret is accepted.
+                case "invalid_client", "unauthorized_client": continue
+                case "invalid_grant": throw GeminiRemoteUsageError.signInAgain
+                default: throw GeminiRemoteUsageError.http(status)
+                }
             }
-        }
-        if self.workingSecret != nil {
-            // The app was updated with a new secret; look again next time.
-            self.workingSecret = nil
-            self.secrets = nil
+            // If Antigravity updated while this app stayed open, re-scan installed secrets once immediately.
+            if attempt == 0 && (hadCachedSecrets || self.workingSecret != nil) {
+                self.workingSecret = nil
+                self.secrets = nil
+                continue
+            }
+            break
         }
         throw GeminiRemoteUsageError.noOAuthClient
     }
@@ -239,7 +276,7 @@ actor GeminiRemoteUsage {
         request.httpMethod = "POST"
         request.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.userAgent(hubVersion: self.hubVersion), forHTTPHeaderField: "User-Agent")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, response) = try await self.load(request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -261,15 +298,30 @@ enum GeminiOAuthClient {
         "Contents/Resources/app/out/main.js",
     ]
 
-    static func installedSecrets(environment: [String: String] = ProcessInfo.processInfo.environment) -> [String] {
-        if let secret = environment["ANTIGRAVITY_OAUTH_CLIENT_SECRET"], !secret.isEmpty { return [secret] }
+    static func installedApps() -> [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let roots = [URL(fileURLWithPath: "/Applications"), home.appendingPathComponent("Applications")]
-        let apps = roots.flatMap { root in
+        return roots.flatMap { root in
             ((try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [])
                 .filter { $0.pathExtension == "app" && Bundle(url: $0).flatMap(\.bundleIdentifier)
                     .map(self.bundleIdentifiers.contains) == true }
         }
+    }
+
+    static func installedHubVersion() -> String? {
+        for app in self.installedApps() {
+            if let version = Bundle(url: app)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+               !version.isEmpty
+            {
+                return version
+            }
+        }
+        return nil
+    }
+
+    static func installedSecrets(environment: [String: String] = ProcessInfo.processInfo.environment) -> [String] {
+        if let secret = environment["ANTIGRAVITY_OAUTH_CLIENT_SECRET"], !secret.isEmpty { return [secret] }
+        let apps = self.installedApps()
         var found: [String] = []
         for app in apps {
             for artifact in self.artifacts {

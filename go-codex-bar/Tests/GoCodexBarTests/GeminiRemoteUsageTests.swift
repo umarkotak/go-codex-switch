@@ -129,6 +129,44 @@ final class GeminiRemoteUsageTests: XCTestCase {
         XCTAssertEqual(usage.windows.map(\.remainingPercent), [10, 50, 90])
     }
 
+    func testResolvesHubUserAgentWithMinimumFloorAndFallsBackToProductionSummary() async throws {
+        XCTAssertEqual(GeminiRemoteUsage.resolvedHubVersion(nil), "2.38.0")
+        XCTAssertEqual(GeminiRemoteUsage.resolvedHubVersion("2.9.1"), "2.38.0")
+        XCTAssertEqual(GeminiRemoteUsage.resolvedHubVersion("2.42.0"), "2.42.0")
+        XCTAssertEqual(GeminiRemoteUsage.resolvedHubVersion("invalid"), "2.38.0")
+
+        let remote = GeminiRemoteUsage(load: { request in
+            XCTAssertTrue(request.value(forHTTPHeaderField: "User-Agent")?.hasPrefix("antigravity/hub/2.42.0 ") == true)
+            switch request.url!.absoluteString {
+            case let url where url.hasSuffix(":loadCodeAssist"):
+                return Self.reply(#"{"cloudaicompanionProject":"p","paidTier":{"name":"Google AI Pro"}}"#)
+            case let url where url.contains("daily-cloudcode-pa"):
+                return Self.reply("{}", status: 503)
+            case let url where url.contains("cloudcode-pa") && url.hasSuffix(":retrieveUserQuotaSummary"):
+                return Self.reply(#"""
+                {"groups":[
+                  {"displayName":"Gemini Models","buckets":[
+                    {"bucketId":"gemini-weekly","remainingFraction":0.87,"resetTime":"2027-01-20T05:00:00Z","window":"weekly"},
+                    {"bucketId":"gemini-5h","remainingFraction":0.96,"resetTime":"2027-01-15T05:00:00Z","window":"5h"}]},
+                  {"displayName":"Claude and GPT models",
+                   "description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+                   "buckets":[
+                    {"bucketId":"3p-weekly","remainingFraction":1,"window":"weekly"},
+                    {"bucketId":"3p-5h","remainingFraction":1,"window":"5h"}]}
+                ]}
+                """#)
+            default:
+                XCTFail("Unexpected \(request.url?.absoluteString ?? "")")
+                return Self.reply("{}", status: 500)
+            }
+        }, findSecrets: { [] }, hubVersion: "2.42.0")
+
+        let usage = try await remote.usage(for: try Self.profile(expiry: "2027-01-15T01:00:00Z"), now: self.now)
+        XCTAssertEqual(usage.windows.map(\.title), ["Gemini Session", "Gemini Weekly", "Claude Session", "Claude Weekly"])
+        XCTAssertEqual(usage.windows.map(\.shortTitle), ["Session", "Weekly", "Claude Session", "Claude Weekly"])
+        XCTAssertEqual(usage.windows.map(\.remainingPercent), [96, 87, 100, 100])
+    }
+
     func testRefusesLoginsWhoseQuotaWouldBeAPlaceholder() async throws {
         let remote = GeminiRemoteUsage(load: { _ in
             Self.reply(#"{"ineligibleTiers":[{"reasonCode":"GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}]}"#)

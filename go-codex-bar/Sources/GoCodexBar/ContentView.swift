@@ -481,7 +481,10 @@ struct ContentView: View {
                 UsageLine(title: $0.shortTitle, remaining: $0.remainingPercent, resetDate: $0.resetDate,
                           resetDescription: $0.resetDescription)
             },
-            unavailableUsage: account.windows.filter { $0.remainingPercent == nil }.map(\.title),
+            unavailableUsage: account.windows.compactMap { window in
+                guard window.remainingPercent == nil else { return nil }
+                return window.isBlockedByWeeklyLimit ? "\(window.title) (weekly limit reached)" : window.title
+            },
             isCollapsed: self.isCardHidden("gemini", account.id),
             toggleCollapsed: { self.toggleCardHidden("gemini", account.id) },
             openButtons: [CardOpenButton(
